@@ -22,7 +22,13 @@ config :mailstore, :bootstrap_shards, [
 config :logger, level: :warning
 
 # Random free port; tests read it with Mailstore.Imap.port/0.
-config :mailstore, :imap, enabled: true, port: 0, proxy_port: 0, num_acceptors: 4
+config :mailstore, :imap,
+  enabled: true,
+  port: 0,
+  proxy_port: 0,
+  num_acceptors: 4,
+  drain_spread: 0,
+  drain_timeout: 1_000
 
 config :mailstore, :pbkdf2_iterations, 1_000
 

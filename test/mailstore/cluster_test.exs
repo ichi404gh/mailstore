@@ -52,6 +52,7 @@ defmodule Mailstore.ClusterTest do
 
     :ok = :erpc.call(node, Application, :put_env, [:logger, :level, :warning])
     {:ok, _} = :erpc.call(node, Application, :ensure_all_started, [:mailstore])
+    :ok = :erpc.call(node, Mailstore.Imap, :await_listening, [])
     wait_until(fn -> node in Placement.members() end)
     {pid, node}
   end
@@ -216,6 +217,7 @@ defmodule Mailstore.ClusterTest do
 
     :ok = :erpc.call(joining, Application, :put_env, [:logger, :level, :warning])
     {:ok, _} = :erpc.call(joining, Application, :ensure_all_started, [:mailstore])
+    :ok = :erpc.call(joining, Mailstore.Imap, :await_listening, [])
 
     assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
     {:ok, actor, _} = Mailbox.subscribe(a.id, "INBOX")

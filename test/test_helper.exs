@@ -3,3 +3,6 @@
 # Tests against a real Kafka: `bench/ingest/kafka.sh start`, then `mix test --only kafka`
 # (MAILSTORE_TEST_KAFKA, default localhost:9092).
 ExUnit.start(exclude: [:s3, :kafka])
+
+# The IMAP listeners open once the directory cache has loaded.
+:ok = Mailstore.Imap.await_listening()

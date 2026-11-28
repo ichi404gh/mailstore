@@ -24,7 +24,12 @@ config :mailstore, :imap,
   # HAProxy (TLS on 993) connects here with a PROXY protocol header
   proxy_port: 1144,
   num_acceptors: 16,
-  hibernate_after: 15_000
+  hibernate_after: 15_000,
+  # On shutdown (SIGTERM): BYE to all connections spread over drain_spread ms, then wait
+  # for them up to drain_timeout ms from the start. The stop timeout of the process
+  # manager (systemd, Docker, Kubernetes) must be longer. See Mailstore.Imap.drain/1.
+  drain_spread: 10_000,
+  drain_timeout: 20_000
 
 # Directory in ETS: poll for changed rows, periodic full reload (drops hard deletes),
 # how long a successful LOGIN is remembered.

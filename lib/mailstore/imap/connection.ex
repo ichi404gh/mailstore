@@ -8,6 +8,10 @@ defmodule Mailstore.Imap.Connection do
   after `:hibernate_after` ms without messages (heap compacted to the minimum). The
   autologout is a timer message rather than a gen_server timeout, because a
   gen_server timeout disables `hibernate_after`.
+
+  Drain (`Mailstore.Imap.drain/1` sends `:drain`): the connection says `* BYE` and closes
+  between commands. With part of a command or a literal in the buffer it waits for the
+  command to complete, runs it, and closes after the reply.
   """
   @behaviour :ranch_protocol
   use GenServer, restart: :temporary
@@ -48,6 +52,7 @@ defmodule Mailstore.Imap.Connection do
       actor: nil,
       actor_ref: nil,
       autologout: nil,
+      draining: false,
       client: client,
       opened_at: System.monotonic_time()
     }
@@ -70,6 +75,9 @@ defmodule Mailstore.Imap.Connection do
     st = arm_autologout(%{st | buffer: st.buffer <> data})
 
     case process(st) do
+      {:ok, %{draining: true, buffer: ""} = st} ->
+        bye(st, "* BYE Server shutting down\r\n")
+
       {:ok, st} ->
         {:noreply, st}
 
@@ -108,11 +116,11 @@ defmodule Mailstore.Imap.Connection do
     if Session.logout?(session), do: {:stop, :normal, st}, else: {:noreply, st}
   end
 
-  def handle_info(:autologout, st) do
-    send_out(st, "* BYE Autologout\r\n")
-    st.transport.close(st.socket)
-    {:stop, :normal, st}
-  end
+  def handle_info(:autologout, st), do: bye(st, "* BYE Autologout\r\n")
+
+  # BYE may be sent at any time (RFC 3501 7.1.5), during IDLE too.
+  def handle_info(:drain, %{buffer: ""} = st), do: bye(st, "* BYE Server shutting down\r\n")
+  def handle_info(:drain, st), do: {:noreply, %{st | draining: true}}
 
   def handle_info(_other, st), do: {:noreply, st}
 
@@ -171,6 +179,12 @@ defmodule Mailstore.Imap.Connection do
         send_out(st, ["* BAD ", reason, "\r\n"])
         {:stop, st}
     end
+  end
+
+  defp bye(st, line) do
+    send_out(st, line)
+    st.transport.close(st.socket)
+    {:stop, :normal, st}
   end
 
   defp arm_autologout(st) do

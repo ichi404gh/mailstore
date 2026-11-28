@@ -28,4 +28,12 @@ defmodule Mailstore.Application do
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Mailstore.Supervisor)
   end
+
+  # Runs on SIGTERM (the VM calls `init:stop`) before the supervision tree goes down:
+  # IMAP clients get BYE and reconnect to another node instead of losing the connection.
+  @impl true
+  def prep_stop(state) do
+    if Process.whereis(Mailstore.Imap), do: Mailstore.Imap.drain()
+    state
+  end
 end
