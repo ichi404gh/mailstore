@@ -64,38 +64,43 @@ defmodule Mailstore.Mailbox.Cold do
     cold_from = Date.add(today, -policy.cold_after_days)
     expires = Date.add(today, -policy.keep_days)
 
-    repo.checkout(fn ->
-      %{rows: [[locked]]} =
-        repo.query!(
-          """
-          SELECT pg_try_advisory_lock(#{@cold_lock}, $1)
-             AND pg_try_advisory_lock_shared(#{Partitions.maintenance_lock()}, 0)
-          """,
-          [policy.id]
-        )
+    repo.checkout(
+      fn ->
+        %{rows: [[locked]]} =
+          repo.query!(
+            """
+            SELECT pg_try_advisory_lock(#{@cold_lock}, $1)
+               AND pg_try_advisory_lock_shared(#{Partitions.maintenance_lock()}, 0)
+            """,
+            [policy.id]
+          )
 
-      try do
-        if locked do
-          clean_uploading(repo, policy.id)
+        try do
+          if locked do
+            clean_uploading(repo, policy.id)
 
-          weeks =
-            for {name, true} <- Partitions.expired(repo, policy.id, cold_from, "message_bodies"),
-                # Expiry takes these anyway.
-                Date.compare(Partitions.week_end(name), expires) == :gt,
-                do: move_week(repo, policy.id, name)
+            weeks =
+              for {name, true} <- Partitions.expired(repo, policy.id, cold_from, "message_bodies"),
+                  # Expiry takes these anyway.
+                  Date.compare(Partitions.week_end(name), expires) == :gt,
+                  do: move_week(repo, policy.id, name)
 
-          %{
-            weeks: for(%{dropped: name} <- weeks, do: name),
-            packs: weeks |> Enum.map(& &1.packs) |> Enum.sum(),
-            bodies: weeks |> Enum.map(& &1.bodies) |> Enum.sum()
-          }
-        else
-          %{weeks: [], packs: 0, bodies: 0}
+            %{
+              weeks: for(%{dropped: name} <- weeks, do: name),
+              packs: weeks |> Enum.map(& &1.packs) |> Enum.sum(),
+              bodies: weeks |> Enum.map(& &1.bodies) |> Enum.sum()
+            }
+          else
+            %{weeks: [], packs: 0, bodies: 0}
+          end
+        after
+          repo.query!("SELECT pg_advisory_unlock_all()")
         end
-      after
-        repo.query!("SELECT pg_advisory_unlock_all()")
-      end
-    end)
+
+        # A checkout may be held 15 s by default: a whole run holds it (the session lock).
+      end,
+      timeout: :infinity
+    )
   end
 
   defp clean_uploading(repo, policy_id) do

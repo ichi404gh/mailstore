@@ -128,25 +128,30 @@ defmodule Mailstore.Mailbox.Partitions do
   holds the shard's lock for this policy.
   """
   def expire(repo, id, %Date{} = cutoff) do
-    repo.checkout(fn ->
-      %{rows: [[locked]]} =
-        repo.query!(
-          """
-          SELECT pg_try_advisory_lock(#{@expire_lock}, $1)
-             AND pg_try_advisory_lock_shared(#{@maintenance_lock}, 0)
-          """,
-          [id]
-        )
+    repo.checkout(
+      fn ->
+        %{rows: [[locked]]} =
+          repo.query!(
+            """
+            SELECT pg_try_advisory_lock(#{@expire_lock}, $1)
+               AND pg_try_advisory_lock_shared(#{@maintenance_lock}, 0)
+            """,
+            [id]
+          )
 
-      try do
-        if locked,
-          do: locked_expire(repo, id, cutoff),
-          else: %{weeks: [], folder_updates: 0, skipped: true}
-      after
-        # Whatever was taken (the AND may have stopped after the first).
-        repo.query!("SELECT pg_advisory_unlock_all()")
-      end
-    end)
+        try do
+          if locked,
+            do: locked_expire(repo, id, cutoff),
+            else: %{weeks: [], folder_updates: 0, skipped: true}
+        after
+          # Whatever was taken (the AND may have stopped after the first).
+          repo.query!("SELECT pg_advisory_unlock_all()")
+        end
+
+        # A checkout may be held 15 s by default: a whole run holds it (the session lock).
+      end,
+      timeout: :infinity
+    )
   end
 
   @doc """
@@ -161,15 +166,22 @@ defmodule Mailstore.Mailbox.Partitions do
     |> Enum.sort_by(&elem(&1, 0), :desc)
     |> Enum.reduce(fun, fn {_id, repo}, inner ->
       fn ->
-        repo.checkout(fn ->
-          repo.query!("SELECT pg_advisory_lock(#{@maintenance_lock}, 0)", [], timeout: :infinity)
+        repo.checkout(
+          fn ->
+            repo.query!("SELECT pg_advisory_lock(#{@maintenance_lock}, 0)", [],
+              timeout: :infinity
+            )
 
-          try do
-            inner.()
-          after
-            repo.query!("SELECT pg_advisory_unlock(#{@maintenance_lock}, 0)")
-          end
-        end)
+            try do
+              inner.()
+            after
+              repo.query!("SELECT pg_advisory_unlock(#{@maintenance_lock}, 0)")
+            end
+
+            # Held for the whole move, not the default 15 s of a checkout.
+          end,
+          timeout: :infinity
+        )
       end
     end)
     |> then(& &1.())
