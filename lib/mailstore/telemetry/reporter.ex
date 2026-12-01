@@ -3,6 +3,8 @@ defmodule Mailstore.Telemetry.Reporter do
   use GenServer
   require Logger
 
+  @doc "Starts reporting every `interval` ms."
+  @spec start_link(pos_integer) :: GenServer.on_start()
   def start_link(interval), do: GenServer.start_link(__MODULE__, interval, name: __MODULE__)
 
   @impl true

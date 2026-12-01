@@ -38,7 +38,7 @@ defmodule Mailstore.Imap.ProtocolTest do
                 {:string, "hi\r\nyo"},
                 {:list, [{:list, [{:atom, "X"}]}]}
               ]} =
-               Parser.tokenize("\"a \\\"b\\\" \\\\c\" {6}\r\nhi\r\nyo ((X))")
+               Parser.tokenize(~s|"a \\"b\\" \\\\c" {6}\r\nhi\r\nyo ((X))|)
     end
 
     test "bracketed fetch attribute stays one atom" do

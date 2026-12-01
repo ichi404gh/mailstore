@@ -32,7 +32,15 @@ defmodule Mailstore.Ingest.Pipeline do
   alias Broadway.Message
   alias Mailstore.Delivery
   alias Mailstore.Ingest.{DeadLetter, Record}
+  alias Mailstore.Mailbox.Unavailable
+  alias Mailstore.Outbound
 
+  @doc """
+  Starts the Broadway pipeline. `config` is the ingest config (`Mailstore.Ingest`):
+  Kafka `hosts`, `group_id`, `topics`, concurrency and batch sizes, `dead_letter_topic`;
+  `producer` replaces the Kafka producer (tests).
+  """
+  @spec start_link(keyword) :: GenServer.on_start()
   def start_link(config) do
     Broadway.start_link(__MODULE__,
       name: Keyword.get(config, :name, __MODULE__),
@@ -183,7 +191,7 @@ defmodule Mailstore.Ingest.Pipeline do
       end
   end
 
-  defp unavailable(%Mailstore.Outbound.Error{}), do: "outbound unavailable"
+  defp unavailable(%Outbound.Error{}), do: "outbound unavailable"
   defp unavailable(_), do: "database unavailable"
 
   # Something in the batch breaks the group commit: find it. Each message alone is
@@ -201,11 +209,11 @@ defmodule Mailstore.Ingest.Pipeline do
     end)
   end
 
-  defp transient?(%Mailstore.Outbound.Error{transient: transient}), do: transient
+  defp transient?(%Outbound.Error{transient: transient}), do: transient
   defp transient?(%DBConnection.ConnectionError{}), do: true
 
   defp transient?(%Postgrex.Error{postgres: %{code: code}}),
-    do: code in Mailstore.Mailbox.Unavailable.transient_codes()
+    do: code in Unavailable.transient_codes()
 
   defp transient?(%Postgrex.Error{}), do: true
   defp transient?(_), do: false
@@ -227,13 +235,7 @@ defmodule Mailstore.Ingest.Pipeline do
 
         case result do
           {:ok, targets} ->
-            Enum.reduce(targets, acc, fn
-              {:stored, _, _, _}, a -> Map.update!(a, :stored, &(&1 + 1))
-              {:duplicate, _}, a -> Map.update!(a, :duplicate, &(&1 + 1))
-              {:discarded, _}, a -> Map.update!(a, :discarded, &(&1 + 1))
-              {:failed, _, _}, a -> Map.update!(a, :failed, &(&1 + 1))
-              {:external, _}, a -> Map.update!(a, :external, &(&1 + 1))
-            end)
+            Enum.reduce(targets, acc, &count_target/2)
 
           {:error, :unknown_recipient} ->
             Map.update!(acc, :unknown, &(&1 + 1))
@@ -243,6 +245,12 @@ defmodule Mailstore.Ingest.Pipeline do
         end
     end)
   end
+
+  defp count_target({:stored, _, _, _}, acc), do: Map.update!(acc, :stored, &(&1 + 1))
+  defp count_target({:duplicate, _}, acc), do: Map.update!(acc, :duplicate, &(&1 + 1))
+  defp count_target({:discarded, _}, acc), do: Map.update!(acc, :discarded, &(&1 + 1))
+  defp count_target({:failed, _, _}, acc), do: Map.update!(acc, :failed, &(&1 + 1))
+  defp count_target({:external, _}, acc), do: Map.update!(acc, :external, &(&1 + 1))
 
   defp failure({:failed, reason}) when is_binary(reason), do: reason
   defp failure(status), do: inspect(status)

@@ -1,8 +1,8 @@
 defmodule Mailstore.MailboxTest do
   @moduledoc "Behaviour through the public API only."
   use Mailstore.DataCase, async: false
-  alias Mailstore.Mailbox
   alias Mailstore.Core.NewMessage
+  alias Mailstore.Mailbox
 
   setup do
     %{account: account_fixture("bob@acme.test")}

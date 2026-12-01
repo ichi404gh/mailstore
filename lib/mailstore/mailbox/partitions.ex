@@ -29,6 +29,8 @@ defmodule Mailstore.Mailbox.Partitions do
   learns them on resync (`EXPUNGE`), and QRESYNC may answer VANISHED with UIDs that
   never existed, so it can be computed from the UIDs that remain.
   """
+  alias Mailstore.Mailbox.{AccountServer, Cold, Retention}
+
   @chunk 1_000
   @ensure_lock_timeout "2s"
   # Session advisory lock (key, policy id): one expiry per shard and policy at a time,
@@ -38,6 +40,14 @@ defmodule Mailstore.Mailbox.Partitions do
   @maintenance_lock 7003
   @lock_timeout "10s"
   @week ~r/^(messages|message_bodies|cold_bodies)_p(\d+)_(\d{4})w(\d{2})$/
+
+  @typedoc """
+  What `expire/3` did: the `messages` week tables expired and the folder counter
+  updates made; `skipped: true` (and nothing done) when another run holds the lock.
+  """
+  @type expire_result ::
+          %{weeks: [String.t()], folder_updates: non_neg_integer}
+          | %{weeks: [], folder_updates: 0, skipped: true}
 
   @doc """
   Make sure partitions exist: for every retention policy, weekly message partitions
@@ -50,13 +60,14 @@ defmodule Mailstore.Mailbox.Partitions do
   and raises (`lock_not_available`). Partitions are made weeks ahead (`deliveries` a
   week), so a later try is in time. Partitions that exist take no lock.
   """
+  @spec ensure(module, Date.t(), pos_integer) :: :ok
   def ensure(repo, from \\ Date.add(Date.utc_today(), -7), weeks \\ 5) do
     {:ok, :ok} =
       repo.transaction(fn ->
         repo.query!("SET LOCAL lock_timeout = '#{@ensure_lock_timeout}'")
 
         repo.query!("SELECT mailstore_ensure_partitions($1::smallint[], $2, $3)", [
-          Mailstore.Mailbox.Retention.ids(),
+          Retention.ids(),
           from,
           weeks
         ])
@@ -77,6 +88,7 @@ defmodule Mailstore.Mailbox.Partitions do
   longer than anything can be replayed from, i.e. the retention of the source topics.
   Returns the dropped partitions.
   """
+  @spec drop_deliveries_before(module, Date.t()) :: [String.t()]
   def drop_deliveries_before(repo, %Date{} = cutoff) do
     %{rows: rows} =
       repo.query!("""
@@ -95,10 +107,11 @@ defmodule Mailstore.Mailbox.Partitions do
   end
 
   @doc """
-  Weeks of policy `id` that ended on or before `cutoff`: `[{suffix, attached?}]` for
-  `messages` (and the same for `message_bodies` with `table: "message_bodies"`),
-  including tables a crashed run detached.
+  Weeks of policy `id` that ended on or before `cutoff`: `[{table_name, attached?}]`
+  for `messages` (or for the partitioned table named by `table`: `"message_bodies"`,
+  `"cold_bodies"`), including tables a crashed run detached.
   """
+  @spec expired(module, non_neg_integer, Date.t(), String.t()) :: [{String.t(), boolean}]
   def expired(repo, id, %Date{} = cutoff, table \\ "messages") do
     %{rows: rows} =
       repo.query!(
@@ -124,9 +137,10 @@ defmodule Mailstore.Mailbox.Partitions do
   @doc """
   Expire policy `id` on this shard up to `cutoff` (a date: weeks that ended on or before
   it go). Runs outside a transaction on one connection. Returns the expired week tables
-  and how many folder counter updates were made (a folder counts once per week); `skipped: true` when another run
-  holds the shard's lock for this policy.
+  and how many folder counter updates were made (a folder counts once per week);
+  `skipped: true` when another run holds the shard's lock for this policy.
   """
+  @spec expire(module, non_neg_integer, Date.t()) :: expire_result
   def expire(repo, id, %Date{} = cutoff) do
     repo.checkout(
       fn ->
@@ -158,33 +172,36 @@ defmodule Mailstore.Mailbox.Partitions do
   Run `fun` holding the maintenance lock of every given shard (`[{shard_id, repo}]`)
   exclusively, taken in shard id order (two moves cannot deadlock). Waits for running
   expiries to finish; expiries started meanwhile skip these shards. Every query `fun`
-  makes through these repos runs on the connection that holds the lock.
+  makes through these repos runs on the connection that holds the lock. Returns what
+  `fun` returns.
   """
+  @spec with_maintenance_lock([{shard_id :: term, repo :: module}], (-> result)) :: result
+        when result: term
   def with_maintenance_lock(shards, fun) do
     shards
     |> Enum.uniq_by(&elem(&1, 0))
     |> Enum.sort_by(&elem(&1, 0), :desc)
     |> Enum.reduce(fun, fn {_id, repo}, inner ->
-      fn ->
-        repo.checkout(
-          fn ->
-            repo.query!("SELECT pg_advisory_lock(#{@maintenance_lock}, 0)", [],
-              timeout: :infinity
-            )
-
-            try do
-              inner.()
-            after
-              repo.query!("SELECT pg_advisory_unlock(#{@maintenance_lock}, 0)")
-            end
-
-            # Held for the whole move, not the default 15 s of a checkout.
-          end,
-          timeout: :infinity
-        )
-      end
+      fn -> with_maintenance_lock_on(repo, inner) end
     end)
     |> then(& &1.())
+  end
+
+  defp with_maintenance_lock_on(repo, fun) do
+    repo.checkout(
+      fn ->
+        repo.query!("SELECT pg_advisory_lock(#{@maintenance_lock}, 0)", [], timeout: :infinity)
+
+        try do
+          fun.()
+        after
+          repo.query!("SELECT pg_advisory_unlock(#{@maintenance_lock}, 0)")
+        end
+
+        # Held for the whole move, not the default 15 s of a checkout.
+      end,
+      timeout: :infinity
+    )
   end
 
   defp locked_expire(repo, id, cutoff) do
@@ -220,7 +237,7 @@ defmodule Mailstore.Mailbox.Partitions do
       end
 
       # The week's locations are gone: nothing refers to its packs any more.
-      Mailstore.Mailbox.Cold.delete_expired_packs(repo, id, cutoff)
+      Cold.delete_expired_packs(repo, id, cutoff)
 
       %{weeks: Enum.map(weeks, &elem(&1, 0)), folder_updates: folders}
     after
@@ -279,7 +296,7 @@ defmodule Mailstore.Mailbox.Partitions do
       end)
 
     # After the commit: the actors read the new counters.
-    if accounts != [], do: Mailstore.Mailbox.AccountServer.reload(accounts)
+    if accounts != [], do: AccountServer.reload(accounts)
 
     if n < @chunk do
       repo.query!("DROP TABLE #{pending}")
@@ -294,6 +311,7 @@ defmodule Mailstore.Mailbox.Partitions do
 
   # Detach without blocking traffic; finish a detach a crashed run left pending.
   @doc false
+  @spec detach(module, String.t(), String.t()) :: :ok
   def detach(repo, parent, name) do
     %{rows: [[pending]]} =
       repo.query!(
@@ -301,15 +319,17 @@ defmodule Mailstore.Mailbox.Partitions do
         [name]
       )
 
-    if pending,
-      do: repo.query!("ALTER TABLE #{parent} DETACH PARTITION #{name} FINALIZE"),
-      else: repo.query!("ALTER TABLE #{parent} DETACH PARTITION #{name} CONCURRENTLY")
+    mode = if pending, do: "FINALIZE", else: "CONCURRENTLY"
+    repo.query!("ALTER TABLE #{parent} DETACH PARTITION #{name} #{mode}")
+    :ok
   end
 
   @doc "Key of the shard maintenance advisory lock (see `with_maintenance_lock/2`)."
+  @spec maintenance_lock() :: integer
   def maintenance_lock, do: @maintenance_lock
 
   @doc "The day after the last day of a week partition (`messages_p0_2026w48` etc.)."
+  @spec week_end(String.t()) :: Date.t()
   def week_end(name) do
     [_, _table, _pid, year, week] = Regex.run(@week, name)
     week_start(String.to_integer(year), String.to_integer(week)) |> Date.add(7)

@@ -3,6 +3,9 @@ defmodule Mailstore.Core.MimeTest do
   alias Mailstore.Core.Mime
   alias Mailstore.Imap.{Fetch, Format}
 
+  doctest Mailstore.Core.Mime
+  doctest Mailstore.Core.Mime.Params
+
   # mixed
   # ├── 1   alternative
   # │   ├── 1.1 text/plain (quoted-printable)

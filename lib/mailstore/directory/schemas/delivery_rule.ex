@@ -1,7 +1,32 @@
 defmodule Mailstore.Directory.Schemas.DeliveryRule do
-  @moduledoc "A delivery rule row; `spec` is `%{\"test\" => ..., \"actions\" => [...]}` (see `Mailstore.Core.Rules`)."
+  @moduledoc ~S"""
+  A delivery rule row (`delivery_rules`); `spec` is `%{"test" => ..., "actions" => [...]}`
+  (see `Mailstore.Core.Rules`). `scope` says whom it applies to: `"global"`, `"tenant"`
+  (with `tenant_id`) or `"account"` (with `account_id`).
+  """
   use Mailstore.Schema
   alias Mailstore.Core.Rules
+  alias Mailstore.Directory.Schemas.{Account, Tenant}
+
+  @typedoc "Where a rule applies: the compiled rule's `scope`, part of its cache key."
+  @type scope_key :: :global | {:tenant, integer} | {:account, integer}
+
+  @type t :: %__MODULE__{
+          __meta__: Ecto.Schema.Metadata.t(),
+          id: integer | nil,
+          scope: String.t() | nil,
+          tenant_id: integer | nil,
+          tenant: Tenant.t() | Ecto.Association.NotLoaded.t() | nil,
+          account_id: integer | nil,
+          account: Account.t() | Ecto.Association.NotLoaded.t() | nil,
+          stage: String.t() | nil,
+          position: integer | nil,
+          name: String.t() | nil,
+          spec: map | nil,
+          enabled: boolean,
+          inserted_at: DateTime.t() | nil,
+          updated_at: DateTime.t() | nil
+        }
 
   schema "delivery_rules" do
     field :scope, :string
@@ -15,6 +40,8 @@ defmodule Mailstore.Directory.Schemas.DeliveryRule do
     timestamps()
   end
 
+  @doc "Validates scope and stage, and compiles the rule: an invalid `spec` is an error on it."
+  @spec changeset(t, map) :: Ecto.Changeset.t()
   def changeset(rule, attrs) do
     rule
     |> cast(attrs, [:scope, :tenant_id, :account_id, :stage, :position, :name, :spec, :enabled])
@@ -34,6 +61,7 @@ defmodule Mailstore.Directory.Schemas.DeliveryRule do
   end
 
   @doc "The map `Mailstore.Core.Rules.compile/1` takes."
+  @spec to_map(t) :: map
   def to_map(rule) do
     Map.merge(rule.spec || %{}, %{
       "id" => rule.id,
@@ -44,6 +72,8 @@ defmodule Mailstore.Directory.Schemas.DeliveryRule do
     })
   end
 
+  @doc "The rule's scope as a term: the compiled rule's `scope` and the cache's key."
+  @spec scope_key(t) :: scope_key
   def scope_key(%{scope: "global"}), do: :global
   def scope_key(%{scope: "tenant", tenant_id: id}), do: {:tenant, id}
   def scope_key(%{scope: "account", account_id: id}), do: {:account, id}

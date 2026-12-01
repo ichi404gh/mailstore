@@ -44,14 +44,7 @@ defmodule Mailstore.Outbound.Kafka do
 
     case Enum.find(records, fn {_, value} -> byte_size(value) > max end) do
       nil ->
-        case publish(config, records) do
-          {:error, reason} when reason in [:message_too_large, :record_list_too_large] ->
-            {:error,
-             %Error{message: "rejected by the topic: #{reason}", reason: reason, transient: false}}
-
-          result ->
-            result
-        end
+        config |> publish(records) |> permanent_if_too_large()
 
       {_, value} ->
         {:error,
@@ -63,6 +56,15 @@ defmodule Mailstore.Outbound.Kafka do
     end
   end
 
+  # The broker refusing the size will refuse it on every retry.
+  defp permanent_if_too_large({:error, reason})
+       when reason in [:message_too_large, :record_list_too_large] do
+    {:error,
+     %Error{message: "rejected by the topic: #{reason}", reason: reason, transient: false}}
+  end
+
+  defp permanent_if_too_large(result), do: result
+
   @doc "Write `[{key, value}]` to the topic and wait for every acknowledgement."
   @spec publish(keyword, [{binary, binary}]) :: :ok | {:error, term}
   def publish(config, records) do
@@ -71,16 +73,20 @@ defmodule Mailstore.Outbound.Kafka do
 
     with {:ok, count} <- :brod.get_partitions_count(@client, topic),
          {:ok, refs} <- produce(topic, count, records) do
-      Enum.reduce_while(refs, :ok, fn ref, :ok ->
-        case :brod.sync_produce_request(ref, timeout) do
-          :ok -> {:cont, :ok}
-          {:error, _} = error -> {:halt, error}
-        end
-      end)
+      await_acks(refs, timeout)
     end
   catch
     # The client is not running (yet) or a producer went down meanwhile.
     :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  defp await_acks(refs, timeout) do
+    Enum.reduce_while(refs, :ok, fn ref, :ok ->
+      case :brod.sync_produce_request(ref, timeout) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp produce(topic, count, records) do
@@ -93,9 +99,11 @@ defmodule Mailstore.Outbound.Kafka do
   end
 
   @doc "The partition the Kafka Java client picks for `key`: murmur2, made positive."
+  @spec partition(binary, pos_integer) :: non_neg_integer
   def partition(key, count), do: band(murmur2(key), 0x7FFFFFFF) |> rem(count)
 
   @doc "Kafka's murmur2 (`org.apache.kafka.common.utils.Utils.murmur2`), unsigned."
+  @spec murmur2(binary) :: non_neg_integer
   def murmur2(data) do
     h = bxor(0x9747B28C, byte_size(data))
     {h, tail} = blocks(data, h)

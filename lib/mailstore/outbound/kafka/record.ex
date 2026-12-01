@@ -24,6 +24,11 @@ defmodule Mailstore.Outbound.Kafka.Record do
   """
   alias Mailstore.Core.{Headers, MimeText}
 
+  @doc """
+  The record of forward `f`, to be sent through the relay named `relay`; `now` stamps
+  it (`ts`, and `message_received_ts` when the forward has no `received_at`). A map
+  ready for `Jason.encode!/1`.
+  """
   @spec build(Mailstore.Outbound.forward(), String.t(), DateTime.t()) :: map
   def build(f, relay, now) do
     headers = Headers.parse(f.raw)

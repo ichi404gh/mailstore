@@ -4,6 +4,8 @@ defmodule Mailstore.Core.UidMapTest do
   alias Mailstore.Core.UidMap
   alias Mailstore.Imap.SequenceSet
 
+  doctest UidMap
+
   test "matches a plain list model under random appends, insertions and removals" do
     :rand.seed(:exsss, {1, 2, 3})
 

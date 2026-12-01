@@ -1,5 +1,30 @@
 defmodule Mailstore.Mailbox.Schemas.Folder do
+  @moduledoc """
+  A folder of an account (`folders`): its name, UID and MODSEQ counters, message
+  counts, \\Recent position, subscription, and the `fenced` mark of a tenant moved
+  away (`Mailstore.Mailbox.Commands`).
+  """
   use Mailstore.Schema
+
+  @type t :: %__MODULE__{
+          __meta__: Ecto.Schema.Metadata.t(),
+          id: integer | nil,
+          tenant_id: integer | nil,
+          account_id: integer | nil,
+          name: String.t() | nil,
+          special_use: String.t() | nil,
+          uidvalidity: pos_integer | nil,
+          uidnext: pos_integer,
+          recent_uid: pos_integer,
+          highest_modseq: non_neg_integer,
+          retained_from_uid: pos_integer,
+          messages_count: non_neg_integer,
+          unseen_count: non_neg_integer,
+          subscribed: boolean,
+          fenced: boolean,
+          inserted_at: DateTime.t() | nil,
+          updated_at: DateTime.t() | nil
+        }
 
   schema "folders" do
     field :tenant_id, :integer

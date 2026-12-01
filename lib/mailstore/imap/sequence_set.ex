@@ -6,8 +6,10 @@ defmodule Mailstore.Imap.SequenceSet do
   """
   alias Mailstore.Core.UidMap
 
+  @typedoc "`a:b` as written (either end may be the larger); `n` alone is `{n, n}`."
   @type range :: {pos_integer | :star, pos_integer | :star}
 
+  @doc "Ranges of a sequence set, in the order written."
   @spec parse(binary) :: {:ok, [range]} | :error
   def parse(bin) do
     bin
@@ -42,6 +44,7 @@ defmodule Mailstore.Imap.SequenceSet do
   end
 
   @doc "Is `n` in the set, given the largest number in use?"
+  @spec member?([range], pos_integer, max :: non_neg_integer) :: boolean
   def member?(ranges, n, max) do
     Enum.any?(ranges, fn {a, b} ->
       {a, b} = {resolve(a, max), resolve(b, max)}
@@ -50,6 +53,7 @@ defmodule Mailstore.Imap.SequenceSet do
   end
 
   @doc "UIDs of the map that the UID set selects, ascending. Cost follows the result size."
+  @spec uids([range], UidMap.t()) :: [pos_integer]
   def uids(ranges, map) do
     max = UidMap.max_uid(map)
 
@@ -62,6 +66,7 @@ defmodule Mailstore.Imap.SequenceSet do
   end
 
   @doc "Sequence numbers (1..size) the set selects, ascending."
+  @spec seqs([range], size :: non_neg_integer) :: [pos_integer]
   def seqs(_ranges, 0), do: []
 
   def seqs(ranges, size) do
@@ -79,6 +84,7 @@ defmodule Mailstore.Imap.SequenceSet do
   defp sort_unique(list, _), do: list |> Enum.sort() |> Enum.dedup()
 
   @doc "Compact form of a sorted list of numbers, e.g. [1,2,3,5] -> \"1:3,5\"."
+  @spec format([pos_integer]) :: String.t()
   def format(numbers) do
     numbers
     |> Enum.chunk_while(

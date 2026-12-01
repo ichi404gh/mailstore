@@ -18,6 +18,27 @@ defmodule Mailstore.Telemetry do
 
   alias Mailstore.Telemetry.{CommandStats, Reporter}
 
+  @typedoc """
+  What `snapshot/1` returns. Memory figures are bytes (`:erlang.memory/0` keys);
+  `wall_ms` is monotonic, meaningful only as a difference between two snapshots.
+  `imap_connection_process_bytes` is there only with `connections: true`.
+  """
+  @type snapshot :: %{
+          required(:at) => DateTime.t(),
+          required(:cpu_ms) => non_neg_integer,
+          required(:wall_ms) => integer,
+          required(:schedulers) => pos_integer,
+          required(:memory) => %{atom => non_neg_integer},
+          required(:process_count) => non_neg_integer,
+          required(:port_count) => non_neg_integer,
+          required(:imap_connections) => non_neg_integer,
+          required(:account_actors) => non_neg_integer,
+          required(:commands) => CommandStats.summary(),
+          optional(:imap_connection_process_bytes) => non_neg_integer
+        }
+
+  @doc "Starts the stats table and, with `:telemetry_report_interval` set, the reporter."
+  @spec start_link(term) :: Supervisor.on_start()
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
 
   @impl true
@@ -39,6 +60,7 @@ defmodule Mailstore.Telemetry do
     * `gc: true` - garbage-collect every process first, for a cleaner memory figure
     * `connections: true` - also sum the memory of IMAP connection processes
   """
+  @spec snapshot(keyword) :: snapshot
   def snapshot(opts \\ []) do
     if opts[:gc], do: Enum.each(Process.list(), &:erlang.garbage_collect/1)
     mem = Map.new(:erlang.memory())
@@ -60,19 +82,20 @@ defmodule Mailstore.Telemetry do
     }
 
     if opts[:connections] do
-      pids = Mailstore.Imap.connection_pids()
-
-      bytes =
-        Enum.reduce(pids, 0, fn pid, acc ->
-          case Process.info(pid, :memory) do
-            {:memory, m} -> acc + m
-            nil -> acc
-          end
-        end)
-
+      bytes = process_memory(Mailstore.Imap.connection_pids())
       Map.put(base, :imap_connection_process_bytes, bytes)
     else
       base
     end
+  end
+
+  # Processes that exited meanwhile count as 0.
+  defp process_memory(pids) do
+    Enum.reduce(pids, 0, fn pid, acc ->
+      case Process.info(pid, :memory) do
+        {:memory, m} -> acc + m
+        nil -> acc
+      end
+    end)
   end
 end

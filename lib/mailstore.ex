@@ -13,6 +13,9 @@ defmodule Mailstore do
       `Mailbox.Schemas.*`, `Mailbox.Partitions`.
     * `Mailstore.Delivery` - routing an incoming message (replaces LMTP + sieve).
       Uses only the public APIs of `Directory` and `Mailbox`.
+    * `Mailstore.Ingest` - the inbound queue: Kafka topics from the SMTP layer,
+      consumed and stored through `Delivery`.
+    * `Mailstore.Outbound` - copies for forwarding targets outside our mailboxes.
     * `Mailstore.Imap` - the IMAP4rev1 server: connection processes, framing, parser,
       session state machine. Uses only `Directory.authenticate` and `Mailbox`.
     * `Mailstore.Core.*` - pure functions with no database or processes: header
@@ -20,7 +23,8 @@ defmodule Mailstore do
     * `Mailstore.Telemetry` - :telemetry events, per-command stats, VM snapshot for
       load tests (`bench/`).
     * Infrastructure: `Mailstore.Repo`, `Mailstore.Shards` (tenant -> shard repo),
-      `Mailstore.Schema`.
+      `Mailstore.Schema`, `Mailstore.ColdStore` (object store of the cold tier),
+      `Mailstore.Cluster` (node discovery, the `:pg` scope).
 
   Rule: a context never touches another context's schemas or queries directly.
   """

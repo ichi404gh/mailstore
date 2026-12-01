@@ -2,6 +2,8 @@ defmodule Mailstore.Core.HeadersTest do
   use ExUnit.Case, async: true
   alias Mailstore.Core.{Headers, NewMessage}
 
+  doctest Headers
+
   test "parses folded headers, ids and addresses" do
     raw =
       "From: \"Bob B\" <Bob@Example.ORG>\r\nSubject: long\r\n  folded subject\r\n" <>

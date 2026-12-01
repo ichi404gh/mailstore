@@ -1,7 +1,12 @@
 defmodule Mailstore.Mailbox.Supervisor do
-  @moduledoc "Process tree of the mailbox context: actor registry, actor supervisor, partition upkeep, placement in the cluster."
+  @moduledoc """
+  Process tree of the mailbox context: actor registry, actor supervisor, partition
+  upkeep, placement in the cluster.
+  """
   use Supervisor
 
+  @doc "Starts the tree; `arg` is ignored."
+  @spec start_link(term) :: Supervisor.on_start()
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
 
   @impl true

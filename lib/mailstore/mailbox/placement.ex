@@ -29,12 +29,19 @@ defmodule Mailstore.Mailbox.Placement do
   @registry Mailstore.Mailbox.Registry
   @supervisor Mailstore.Mailbox.AccountSupervisor
 
+  @doc "Started by `Mailstore.Mailbox.Supervisor`, after the actor supervisor."
+  @spec start_link(term) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc "The node that owns `account_id` under the current members."
+  @spec owner(integer) :: node
   def owner(account_id), do: owner(account_id, members())
 
-  @doc "The owner under a given member list (pure; used by tests and rebalancing)."
+  @doc """
+  The owner under a given member list (pure; used by tests and rebalancing). An empty
+  list means this node.
+  """
+  @spec owner(integer, [node]) :: node
   def owner(_account_id, []), do: node()
   def owner(_account_id, [only]), do: only
 
@@ -42,13 +49,14 @@ defmodule Mailstore.Mailbox.Placement do
     do: Enum.max_by(nodes, &:erlang.phash2({account_id, &1}, 4_294_967_296))
 
   @doc "Nodes that run the mailbox context, sorted. Before joining: just this node."
+  @spec members() :: [node, ...]
   def members, do: :persistent_term.get(@members, [node()])
 
   @impl true
   def init(nil) do
     :ok = :pg.join(Cluster.scope(), @group, self())
     {ref, pids} = :pg.monitor(Cluster.scope(), @group)
-    publish(pids)
+    _members = publish(pids)
     {:ok, %{ref: ref, pids: MapSet.new(pids)}}
   end
 
@@ -86,15 +94,19 @@ defmodule Mailstore.Mailbox.Placement do
     me = node()
     nodes = members()
 
-    Task.start(fn ->
-      moved =
-        for {account_id, pid} <-
-              Registry.select(@registry, [{{:"$1", :"$2", :_}, [], [{{:"$1", :"$2"}}]}]),
-            owner(account_id, nodes) != me do
-          DynamicSupervisor.terminate_child(@supervisor, pid)
-        end
+    {:ok, _pid} =
+      Task.start(fn ->
+        moved =
+          for {account_id, pid} <-
+                Registry.select(@registry, [{{:"$1", :"$2", :_}, [], [{{:"$1", :"$2"}}]}]),
+              owner(account_id, nodes) != me do
+            DynamicSupervisor.terminate_child(@supervisor, pid)
+          end
 
-      if moved != [], do: Logger.info("mailbox placement: handed over #{length(moved)} accounts")
-    end)
+        if moved != [],
+          do: Logger.info("mailbox placement: handed over #{length(moved)} accounts")
+      end)
+
+    :ok
   end
 end

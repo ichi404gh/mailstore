@@ -32,7 +32,33 @@ defmodule Mailstore.Directory.Cache do
   import Ecto.Query
   alias Mailstore.Core.Rules
   alias Mailstore.Directory.Schemas.{Account, DeliveryRule, Forwarding, Tenant}
-  alias Mailstore.Repo
+  alias Mailstore.{Repo, Shards}
+
+  @typedoc """
+  An account as the cache keeps it: only what lookups and LOGIN need (no Ecto metadata,
+  timestamps or associations). `Mailstore.Directory` returns these once loaded.
+  """
+  @type account :: %{
+          id: integer,
+          tenant_id: integer,
+          domain_id: integer,
+          address: String.t(),
+          password_hash: String.t() | nil,
+          status: String.t(),
+          kind: String.t()
+        }
+
+  @typedoc "A forwarding rule as the cache keeps it (the fields of `Forwarding.t()`)."
+  @type forwarding :: %{
+          id: integer,
+          tenant_id: integer,
+          source_account_id: integer,
+          target_account_id: integer | nil,
+          target_address: String.t() | nil,
+          mode: String.t(),
+          only_classes: [String.t()] | nil,
+          enabled: boolean
+        }
 
   # How long after stamping its rows a directory transaction may still commit.
   @late_commit_s 5
@@ -48,13 +74,18 @@ defmodule Mailstore.Directory.Cache do
   @secret {__MODULE__, :secret}
   @batch 5_000
 
+  @doc "Starts the cache; it loads the directory after `init/1`, without blocking startup."
+  @spec start_link(term) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   ## Reads (any process)
 
   @doc "True once the initial load finished; until then callers use the database."
+  @spec loaded?() :: boolean
   def loaded?, do: :persistent_term.get(@loaded, false)
 
+  @doc "Account by id, any status; nil if unknown."
+  @spec account(integer) :: account | nil
   def account(id) do
     case :ets.lookup(@accounts, id) do
       [{_, account}] -> account
@@ -62,6 +93,8 @@ defmodule Mailstore.Directory.Cache do
     end
   end
 
+  @doc "Account by address (any case), any status; nil if unknown."
+  @spec lookup(String.t()) :: account | nil
   def lookup(address) do
     case :ets.lookup(@addresses, String.downcase(address)) do
       [{_, id}] -> account(id)
@@ -69,10 +102,14 @@ defmodule Mailstore.Directory.Cache do
     end
   end
 
+  @doc "Forwarding rules of an account, enabled or not, in id order."
+  @spec forwardings(integer) :: [forwarding]
   def forwardings(account_id) do
     :ets.select(@forwardings, [{{{account_id, :_}, :"$1"}, [], [:"$1"]}])
   end
 
+  @doc "The shard a tenant lives on; nil if unknown."
+  @spec tenant_shard(integer) :: Shards.shard_id() | nil
   def tenant_shard(tenant_id) do
     case :ets.lookup(@tenants, tenant_id) do
       [{_, shard}] -> shard
@@ -81,12 +118,18 @@ defmodule Mailstore.Directory.Cache do
   end
 
   @doc "Compiled delivery rules for a mailbox: global, its tenant's and its own (unsorted)."
+  @spec rules(integer, integer) :: [Rules.t()]
   def rules(tenant_id, account_id) do
     :persistent_term.get(@global_rules, []) ++
       :ets.select(@rules, [{{{{:tenant, tenant_id}, :_}, :"$1"}, [], [:"$1"]}]) ++
       :ets.select(@rules, [{{{{:account, account_id}, :_}, :"$1"}, [], [:"$1"]}])
   end
 
+  @doc """
+  Whether this password was verified for the account within `auth_ttl_ms` (and its
+  `password_hash` has not changed since).
+  """
+  @spec auth_ok?(account | Account.t(), String.t()) :: boolean
   def auth_ok?(account, password) do
     case :ets.lookup(@auth, {account.id, fingerprint(account, password)}) do
       [{_, expires}] -> expires > now()
@@ -94,6 +137,8 @@ defmodule Mailstore.Directory.Cache do
     end
   end
 
+  @doc "Remember a successful password check for `auth_ttl_ms` (default one hour)."
+  @spec remember_auth(account | Account.t(), String.t()) :: :ok
   def remember_auth(account, password) do
     ttl = config(:auth_ttl_ms, :timer.hours(1))
     :ets.insert(@auth, {{account.id, fingerprint(account, password)}, now() + ttl})
@@ -102,25 +147,39 @@ defmodule Mailstore.Directory.Cache do
 
   ## Writes (Directory on this node)
 
+  @doc "Apply an account written on this node now, without waiting for the poll."
+  @spec put_account(Account.t()) :: :ok
   def put_account(%Account{} = account),
     do: GenServer.call(__MODULE__, {:put_account, compact(account)})
 
+  @doc "Apply a forwarding rule written on this node now."
+  @spec put_forwarding(Forwarding.t()) :: :ok
   def put_forwarding(%Forwarding{} = fwd),
     do: GenServer.call(__MODULE__, {:put_forwarding, compact(fwd)})
 
+  @doc "Apply a tenant written on this node now."
+  @spec put_tenant(Tenant.t()) :: :ok
   def put_tenant(%Tenant{} = tenant),
     do: GenServer.call(__MODULE__, {:put_tenant, compact(tenant)})
 
+  @doc "Apply a delivery rule written on this node now; a disabled or invalid one leaves."
+  @spec put_rule(DeliveryRule.t()) :: :ok
   def put_rule(%DeliveryRule{} = rule), do: GenServer.call(__MODULE__, {:put_rule, compact(rule)})
+
+  @doc "Drop a delivery rule deleted on this node."
+  @spec delete_rule(DeliveryRule.t()) :: :ok
   def delete_rule(%DeliveryRule{} = rule), do: GenServer.call(__MODULE__, {:delete_rule, rule})
 
   @doc "Reload all rules now (after a bulk import that deleted rows)."
+  @spec reload_rules() :: :ok
   def reload_rules, do: GenServer.call(__MODULE__, :reload_rules, 60_000)
 
   @doc "Pick up database changes now (instead of waiting for the next poll)."
+  @spec refresh() :: :ok
   def refresh, do: GenServer.call(__MODULE__, :refresh, 60_000)
 
   @doc "Empty everything (tests truncate the database)."
+  @spec reset() :: :ok
   def reset, do: GenServer.call(__MODULE__, :reset)
 
   ## Server
@@ -128,12 +187,12 @@ defmodule Mailstore.Directory.Cache do
   @impl true
   def init(nil) do
     opts = [:public, :named_table, read_concurrency: true]
-    :ets.new(@accounts, [:set | opts])
-    :ets.new(@addresses, [:set | opts])
-    :ets.new(@forwardings, [:ordered_set | opts])
-    :ets.new(@auth, [:set, {:write_concurrency, true} | opts])
-    :ets.new(@rules, [:ordered_set | opts])
-    :ets.new(@tenants, [:set | opts])
+    @accounts = :ets.new(@accounts, [:set | opts])
+    @addresses = :ets.new(@addresses, [:set | opts])
+    @forwardings = :ets.new(@forwardings, [:ordered_set | opts])
+    @auth = :ets.new(@auth, [:set, {:write_concurrency, true} | opts])
+    @rules = :ets.new(@rules, [:ordered_set | opts])
+    @tenants = :ets.new(@tenants, [:set | opts])
     :persistent_term.put(@global_rules, [])
     :persistent_term.put(@secret, :crypto.strong_rand_bytes(32))
     :persistent_term.put(@loaded, false)

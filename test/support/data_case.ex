@@ -5,6 +5,8 @@ defmodule Mailstore.DataCase do
   directory (mailstore_test) and of every shard (mailstore_test_shard1, ...).
   """
   use ExUnit.CaseTemplate
+  alias Mailstore.Directory.Cache
+  alias Mailstore.Mailbox.AccountSupervisor
 
   using do
     quote do
@@ -14,7 +16,7 @@ defmodule Mailstore.DataCase do
   end
 
   setup do
-    sup = Mailstore.Mailbox.AccountSupervisor
+    sup = AccountSupervisor
 
     for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid) do
       DynamicSupervisor.terminate_child(sup, pid)
@@ -32,7 +34,7 @@ defmodule Mailstore.DataCase do
             "TRUNCATE folders, messages, message_bodies, cold_bodies, cold_packs, vanished, deliveries"
           )
 
-    Mailstore.Directory.Cache.reset()
+    Cache.reset()
     Mailstore.Mailbox.ensure_partitions()
     :ok
   end

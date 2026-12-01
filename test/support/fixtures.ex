@@ -1,6 +1,7 @@
 defmodule Mailstore.Fixtures do
-  alias Mailstore.{Directory, Mailbox}
+  @moduledoc "Test data: tenants, accounts and messages, created through the public API."
   alias Mailstore.Core.NewMessage
+  alias Mailstore.{Directory, Mailbox}
 
   def tenant_fixture(name \\ "acme") do
     {:ok, tenant} = Directory.create_tenant(%{name: name})

@@ -8,6 +8,8 @@ defmodule Mailstore.Core.FolderName do
   @sep "/"
   @max_bytes 1024
 
+  @doc "Hierarchy separator, as LIST shows it."
+  @spec separator() :: String.t()
   def separator, do: @sep
 
   @doc """
@@ -15,8 +17,11 @@ defmodule Mailstore.Core.FolderName do
 
   A trailing separator only says the name may get children (`CREATE foo/`), so it is
   dropped. INBOX is case-insensitive, also as the first component (`inbox/x` is
-  `INBOX/x`).
+  `INBOX/x`). Invalid: empty, longer than 1024 bytes, starting with the separator,
+  containing an empty component or the LIST wildcards `*` `%`, or bytes outside
+  printable ASCII.
   """
+  @spec normalize(String.t()) :: {:ok, String.t()} | {:error, :invalid_name}
   def normalize(name) when is_binary(name) do
     name = String.trim_trailing(name, @sep)
 
@@ -52,6 +57,7 @@ defmodule Mailstore.Core.FolderName do
   defp ascii_printable?(_), do: false
 
   @doc ~s(Ancestors of a name, outermost first: "a/b/c" -> ["a", "a/b"].)
+  @spec parents(String.t()) :: [String.t()]
   def parents(name) do
     parts = String.split(name, @sep)
 
@@ -60,9 +66,14 @@ defmodule Mailstore.Core.FolderName do
   end
 
   @doc "Is `name` the folder `parent` or inside it?"
+  @spec within?(String.t(), String.t()) :: boolean
   def within?(name, parent), do: name == parent or String.starts_with?(name, parent <> @sep)
 
-  @doc "Name after moving `parent` (and so `name` inside it) to `new_parent`."
+  @doc """
+  Name after moving `parent` (and so `name` inside it) to `new_parent`: RENAME of a
+  folder with children. `name` must be `within?/2` `parent`.
+  """
+  @spec reparent(String.t(), String.t(), String.t()) :: String.t()
   def reparent(name, parent, new_parent) do
     new_parent <> binary_part(name, byte_size(parent), byte_size(name) - byte_size(parent))
   end

@@ -2,6 +2,8 @@ defmodule Mailstore.Core.BodyCodecTest do
   use ExUnit.Case, async: true
   alias Mailstore.Core.BodyCodec
 
+  doctest BodyCodec
+
   test "zstd round-trips and compresses repetitive mail" do
     raw = String.duplicate("Hi Bob, just following up. ", 80)
     {codec, data} = BodyCodec.encode(raw)

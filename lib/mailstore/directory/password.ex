@@ -10,6 +10,11 @@ defmodule Mailstore.Directory.Password do
   """
   @scheme "{PBKDF2-SHA256}"
 
+  @doc """
+  Hash `password` with a fresh salt: `{PBKDF2-SHA256}iterations$salt$key` (base64).
+  `iterations` defaults to `config :mailstore, :pbkdf2_iterations` (100 000).
+  """
+  @spec hash(String.t(), pos_integer | nil) :: String.t()
   def hash(password, iterations \\ nil) when is_binary(password) do
     iterations = iterations || Application.get_env(:mailstore, :pbkdf2_iterations, 100_000)
     salt = :crypto.strong_rand_bytes(16)
@@ -17,6 +22,11 @@ defmodule Mailstore.Directory.Password do
     "#{@scheme}#{iterations}$#{Base.encode64(salt)}$#{Base.encode64(dk)}"
   end
 
+  @doc """
+  Whether `password` matches `hash`. A malformed hash, an unknown scheme or no hash
+  (nil: an account without a password) is `false`.
+  """
+  @spec verify(String.t() | nil, String.t()) :: boolean
   def verify(@scheme <> rest, password) when is_binary(password) do
     with [iter, salt, dk] <- String.split(rest, "$"),
          {iterations, ""} <- Integer.parse(iter),

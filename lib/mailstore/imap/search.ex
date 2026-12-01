@@ -12,9 +12,50 @@ defmodule Mailstore.Imap.Search do
   unparsable. FROM/TO/CC/BCC match the raw header or any parsed address, so comments
   and groups do not hide an address.
   """
-  alias Mailstore.Core.{Address, Headers}
-  alias Mailstore.Core.UidMap
-  alias Mailstore.Imap.{Format, SequenceSet}
+  alias Mailstore.Core.{Address, Headers, UidMap}
+  alias Mailstore.Imap.{Format, Parser, SequenceSet}
+
+  @typedoc """
+  A search key. Flag names keep their case (system flags match case-insensitively,
+  keywords exactly); header field names are lowercase; strings match as
+  case-insensitive substrings. `:date` compares the internal date, `:sent` the Date
+  header. A parsed query is always `{:and, keys}`.
+  """
+  @type key ::
+          :all
+          | :none
+          | :recent
+          | {:not, key}
+          | {:and, [key]}
+          | {:or, key, key}
+          | {:flag, name :: binary, set? :: boolean}
+          | {:header, field :: binary, substring :: binary}
+          | {:body, binary}
+          | {:text, binary}
+          | {:larger, integer}
+          | {:smaller, integer}
+          | {:date | :sent, :before | :on | :since, Date.t()}
+          | {:seqset | :uidset, [SequenceSet.range()]}
+
+  @typedoc "The cheapest data that answers a query; see `needs/1`."
+  @type need :: :ids | :flags | :full
+
+  @typedoc """
+  A message to match: `:seq` and `:uid` always, plus what `needs/1` asked for
+  (`:flags`, `:size`, `:internal_date`, `:envelope`, `:raw`).
+  """
+  @type message :: %{
+          required(:seq) => pos_integer,
+          required(:uid) => pos_integer,
+          optional(atom) => term
+        }
+
+  @typedoc "The session's view: largest sequence number and UID, \\Recent UIDs."
+  @type context :: %{
+          required(:max_seq) => non_neg_integer,
+          required(:max_uid) => non_neg_integer,
+          optional(:recent) => MapSet.t(pos_integer)
+        }
 
   @flag_keys %{
     "ANSWERED" => {"\\Answered", true},
@@ -59,6 +100,12 @@ defmodule Mailstore.Imap.Search do
     "message-id" => "message_id"
   }
 
+  @doc """
+  Parses SEARCH arguments, with an optional leading `CHARSET` (only UTF-8 and
+  US-ASCII), into `{:and, keys}`. `{:error, :badcharset}` is for a NO [BADCHARSET];
+  other errors carry the text for a BAD reply.
+  """
+  @spec parse([Parser.token()]) :: {:ok, key} | {:error, :badcharset | binary}
   def parse([{:atom, a}, charset | rest]) do
     if String.upcase(a) == "CHARSET" do
       if String.upcase(value(charset)) in ["UTF-8", "US-ASCII"],
@@ -87,6 +134,8 @@ defmodule Mailstore.Imap.Search do
     with {:ok, keys} <- keys(list, []), do: {:ok, {:and, keys}, rest}
   end
 
+  # A flat keyword table: its branches are not logic to split up.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp key([{:atom, a} | rest]) do
     up = String.upcase(a)
 
@@ -193,6 +242,7 @@ defmodule Mailstore.Imap.Search do
     * `:flags` - also flags, size, dates: narrow rows, no envelope or body
     * `:full` - headers or text: envelope, and bodies if `needs_body?/1`
   """
+  @spec needs(key) :: need
   def needs(:all), do: :ids
   def needs(:none), do: :ids
   def needs({:seqset, _}), do: :ids
@@ -214,6 +264,7 @@ defmodule Mailstore.Imap.Search do
   end
 
   @doc "Is this exactly `UNSEEN`? (Served from a partial index.)"
+  @spec only_unseen?(key) :: boolean
   def only_unseen?({:and, [{:flag, "\\Seen", false}]}), do: true
   def only_unseen?(_), do: false
 
@@ -221,6 +272,7 @@ defmodule Mailstore.Imap.Search do
   UIDs that can possibly match, from a top-level UID or sequence set ANDed with the rest
   (e.g. `UID 4380:* UNSEEN`), or `:all`. Narrows what is loaded from the database.
   """
+  @spec candidates(key, UidMap.t()) :: [pos_integer] | :all
   def candidates({:and, keys}, map) do
     Enum.find_value(keys, :all, fn
       {:uidset, r} -> SequenceSet.uids(r, map)
@@ -232,6 +284,7 @@ defmodule Mailstore.Imap.Search do
   def candidates(_tree, _map), do: :all
 
   @doc "Does evaluation need message bodies?"
+  @spec needs_body?(key) :: boolean
   def needs_body?({:and, keys}), do: Enum.any?(keys, &needs_body?/1)
   def needs_body?({:or, a, b}), do: needs_body?(a) or needs_body?(b)
   def needs_body?({:not, a}), do: needs_body?(a)
@@ -241,9 +294,10 @@ defmodule Mailstore.Imap.Search do
   def needs_body?(_), do: false
 
   @doc """
-  `msgs`: maps with :seq, :uid, :flags, :size, :internal_date, :envelope and :raw (or nil).
-  Returns matching messages in sequence order.
+  The messages that match, in the order given (sequence order from the callers).
+  `msgs` carry the fields `needs/1` asked for; `:raw` may be nil.
   """
+  @spec run(key, [msg], context) :: [msg] when msg: message
   def run(tree, msgs, %{max_seq: _, max_uid: _} = ctx),
     do: Enum.filter(msgs, &match(tree, &1, ctx))
 

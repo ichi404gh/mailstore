@@ -17,20 +17,31 @@ defmodule Mailstore.Core.MimeText do
 
   @hex ~c"0123456789ABCDEFabcdef"
 
-  @doc "RFC 2047: `=?charset?B|Q?text?=` words decoded; whitespace between two words dropped."
+  @doc """
+  RFC 2047: `=?charset?B|Q?text?=` words decoded; whitespace between two words
+  dropped. A word that does not decode is kept as it is; one in a charset not listed
+  above keeps its bytes, so the result is not always valid UTF-8.
+  """
+  @spec decode_header(binary) :: binary
+  @spec decode_header(nil) :: nil
   def decode_header(nil), do: nil
 
   def decode_header(value) do
     if String.contains?(value, "=?") do
-      ~r/=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=(?:\s+(?==\?[^?\s]+\?[bBqQ]\?))?/
-      |> Regex.replace(value, fn whole, charset, enc, text ->
-        case decode_word(enc, text) do
-          {:ok, bytes} -> to_utf8(bytes, charset)
-          :error -> whole
-        end
-      end)
+      Regex.replace(
+        ~r/=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=(?:\s+(?==\?[^?\s]+\?[bBqQ]\?))?/,
+        value,
+        &decode_encoded_word/4
+      )
     else
       value
+    end
+  end
+
+  defp decode_encoded_word(whole, charset, enc, text) do
+    case decode_word(enc, text) do
+      {:ok, bytes} -> to_utf8(bytes, charset)
+      :error -> whole
     end
   end
 
@@ -43,7 +54,11 @@ defmodule Mailstore.Core.MimeText do
 
   defp decode_word(_q, text), do: {:ok, text |> String.replace("_", " ") |> qp_decode()}
 
-  @doc "Decoded text of every text/* leaf part, in order (`tree` from `Mime.parse/1`)."
+  @doc """
+  Decoded text of every text/* leaf part, in order, also inside message/rfc822 parts.
+  `tree` is the message's `Mime.parse/1` result, if already known.
+  """
+  @spec parts(binary, Mime.entity() | nil) :: [binary]
   def parts(raw, tree \\ nil) do
     tree = tree || Mime.parse(raw)
 
@@ -63,7 +78,11 @@ defmodule Mailstore.Core.MimeText do
   defp leaves(%{"m" => message}, acc), do: leaves(message, acc)
   defp leaves(node, acc), do: [node | acc]
 
-  @doc "A part body with its transfer encoding undone and charset converted."
+  @doc """
+  A part body with its transfer encoding (base64, quoted-printable; any other is
+  identity) undone and its charset converted. Malformed base64 keeps the bytes.
+  """
+  @spec decode_body(binary, String.t() | nil, String.t() | nil) :: binary
   def decode_body(bytes, encoding, charset) do
     bytes
     |> undo_transfer_encoding(encoding && String.downcase(encoding))

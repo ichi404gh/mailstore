@@ -3,10 +3,12 @@ defmodule Mailstore.Application do
   use Application
   require Logger
 
+  alias Mailstore.Mailbox.Retention
+
   @impl true
   def start(_type, _args) do
     # A bad retention configuration stops the start, not the first delivery.
-    Mailstore.Mailbox.Retention.load!()
+    _config = Retention.load!()
 
     children =
       [
@@ -33,7 +35,7 @@ defmodule Mailstore.Application do
   # IMAP clients get BYE and reconnect to another node instead of losing the connection.
   @impl true
   def prep_stop(state) do
-    if Process.whereis(Mailstore.Imap), do: Mailstore.Imap.drain()
+    _drained = if Process.whereis(Mailstore.Imap), do: Mailstore.Imap.drain()
     state
   end
 end

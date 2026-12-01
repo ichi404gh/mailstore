@@ -16,31 +16,55 @@ defmodule Mailstore.ColdStore do
   Without `:cold_store` the cold tier is off: bodies stay in Postgres until they expire.
   """
 
-  @callback put(config :: map, key :: String.t(), data :: binary) :: :ok | {:error, term}
+  @typedoc "The adapter's view of `config :mailstore, :cold_store`, as a map."
+  @type config :: %{:adapter => module, optional(atom) => term}
+
+  @doc """
+  Store `data` under `key`, replacing what is there. `:ok` only once it is stored
+  whole: the adapter checks it arrived intact.
+  """
+  @callback put(config, key :: String.t(), data :: binary) :: :ok | {:error, term}
+
+  @doc """
+  Exactly `length` bytes of `key` from `offset`; fewer (the object is shorter) is an
+  error, not a short result.
+  """
   @callback get_range(
-              config :: map,
+              config,
               key :: String.t(),
               offset :: non_neg_integer,
               length :: pos_integer
             ) ::
               {:ok, binary} | {:error, term}
-  @callback size(config :: map, key :: String.t()) ::
+
+  @doc "Size of the object in bytes; `{:error, :not_found}` if there is none."
+  @callback size(config, key :: String.t()) ::
               {:ok, non_neg_integer} | {:error, :not_found | term}
-  @callback delete(config :: map, key :: String.t()) :: :ok | {:error, term}
+
+  @doc "Remove `key`; a missing key is not an error."
+  @callback delete(config, key :: String.t()) :: :ok | {:error, term}
 
   @doc "Whether a cold store is configured."
+  @spec enabled?() :: boolean
   def enabled?, do: config() != nil
 
-  @doc "Store `data` under `key`. The store checks it arrived intact (Content-MD5 on S3)."
+  @doc """
+  Store `data` under `key`. The store checks it arrived intact (Content-MD5 on S3).
+  Every call is `{:error, :cold_store_not_configured}` without a cold store.
+  """
+  @spec put(String.t(), binary) :: :ok | {:error, term}
   def put(key, data), do: call(:put, [key, data])
 
   @doc "`length` bytes of `key` from `offset`."
+  @spec get_range(String.t(), non_neg_integer, pos_integer) :: {:ok, binary} | {:error, term}
   def get_range(key, offset, length), do: call(:get_range, [key, offset, length])
 
   @doc "Size of the stored object."
+  @spec size(String.t()) :: {:ok, non_neg_integer} | {:error, :not_found | term}
   def size(key), do: call(:size, [key])
 
   @doc "Remove `key`; a missing key is not an error."
+  @spec delete(String.t()) :: :ok | {:error, term}
   def delete(key), do: call(:delete, [key])
 
   defp call(fun, args) do

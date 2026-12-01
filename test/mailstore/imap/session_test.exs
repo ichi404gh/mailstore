@@ -6,6 +6,7 @@ defmodule Mailstore.Imap.SessionTest do
   use Mailstore.DataCase, async: false
   alias Mailstore.{Delivery, Mailbox}
   alias Mailstore.Imap.Session
+  alias Mailstore.Mailbox.AccountServer
 
   setup do
     %{account: account_fixture("bob@acme.test", password: "secret")}
@@ -32,7 +33,7 @@ defmodule Mailstore.Imap.SessionTest do
     {:ok, [{:stored, account_id, _, _}]} =
       Delivery.deliver(raw_message(opts), "bob@acme.test", class: :reply)
 
-    if pid = Mailstore.Mailbox.AccountServer.whereis(account_id), do: :sys.get_state(pid)
+    if pid = AccountServer.whereis(account_id), do: :sys.get_state(pid)
   end
 
   describe "not authenticated" do

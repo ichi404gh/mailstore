@@ -1,5 +1,20 @@
 defmodule Mailstore.Mailbox.Schemas.MessageBody do
+  @moduledoc """
+  The raw bytes of a message (`message_bodies`), encoded by `Mailstore.Core.BodyCodec`
+  (`codec`, `data`). Same key and partitions as `messages`; old weeks move to the cold
+  tier (`Mailstore.Mailbox.Cold`).
+  """
   use Mailstore.Schema
+
+  @type t :: %__MODULE__{
+          __meta__: Ecto.Schema.Metadata.t(),
+          folder_id: integer | nil,
+          uid: pos_integer | nil,
+          stored_at: DateTime.t() | nil,
+          retention: non_neg_integer | nil,
+          codec: non_neg_integer | nil,
+          data: binary | nil
+        }
 
   @primary_key false
   schema "message_bodies" do

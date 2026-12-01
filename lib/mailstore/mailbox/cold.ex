@@ -38,10 +38,25 @@ defmodule Mailstore.Mailbox.Cold do
   # Ranges of one pack closer than this are fetched in one request.
   @coalesce_gap 256 * 1024
 
+  @typedoc "A body as stored: `Mailstore.Core.BodyCodec` codec and data."
+  @type body :: {codec :: non_neg_integer, data :: binary}
+
+  @typedoc "A body to pack: `{folder_id, uid, stored_at, codec, offset, length, data}`."
+  @type entry ::
+          {integer, pos_integer, DateTime.t(), non_neg_integer, non_neg_integer, non_neg_integer,
+           binary}
+
+  @typedoc "An index entry of a pack: `{folder_id, uid, offset, length, codec}`."
+  @type index_entry ::
+          {non_neg_integer, non_neg_integer, non_neg_integer, non_neg_integer, non_neg_integer}
+
   @doc """
   Move every due week of every cold policy on every shard. Returns
-  `{:ok, %{weeks: [table], packs: n, bodies: n}}`.
+  `{:ok, %{weeks: [table], packs: n, bodies: n}}` (`weeks`: the `message_bodies`
+  partitions dropped). Without a cold store, does nothing. Raises on errors.
   """
+  @spec run(Date.t()) ::
+          {:ok, %{weeks: [String.t()], packs: non_neg_integer, bodies: non_neg_integer}}
   def run(today \\ Date.utc_today()) do
     if ColdStore.enabled?() do
       results =
@@ -77,7 +92,7 @@ defmodule Mailstore.Mailbox.Cold do
 
         try do
           if locked do
-            clean_uploading(repo, policy.id)
+            :ok = clean_uploading(repo, policy.id)
 
             weeks =
               for {name, true} <- Partitions.expired(repo, policy.id, cold_from, "message_bodies"),
@@ -114,6 +129,8 @@ defmodule Mailstore.Mailbox.Cold do
       repo.query!("DELETE FROM cold_bodies WHERE pack_id = $1", [id])
       repo.query!("DELETE FROM cold_packs WHERE id = $1", [id])
     end
+
+    :ok
   end
 
   # Pack the week's bodies tenant by tenant, then drop the hot partition.
@@ -144,7 +161,7 @@ defmodule Mailstore.Mailbox.Cold do
       repo.query!("SET lock_timeout = '10s'")
 
       try do
-        Partitions.detach(repo, "message_bodies_p#{policy_id}", hot)
+        :ok = Partitions.detach(repo, "message_bodies_p#{policy_id}", hot)
         repo.query!("DROP TABLE #{hot}")
       after
         repo.query!("RESET lock_timeout")
@@ -258,6 +275,7 @@ defmodule Mailstore.Mailbox.Cold do
   folder_id, uid, offset as 64-bit, length as 32-bit, codec as 16-bit, big-endian),
   then the index size (64-bit) and `#{@magic}`.
   """
+  @spec encode([entry]) :: binary
   def encode(entries) do
     index =
       for {f, u, _at, codec, offset, length, _data} <- entries,
@@ -273,6 +291,7 @@ defmodule Mailstore.Mailbox.Cold do
   end
 
   @doc "The index of a pack: `[{folder_id, uid, offset, length, codec}]`."
+  @spec decode_index(binary) :: [index_entry]
   def decode_index(pack) do
     size = byte_size(pack)
     <<index_size::64, @magic>> = binary_part(pack, size - 16, 16)
@@ -284,8 +303,10 @@ defmodule Mailstore.Mailbox.Cold do
 
   @doc """
   Bodies of `uids` that are in the cold tier: `%{uid => {codec, data}}`. Ranges of one
-  pack that lie close together are fetched in one request; packs in parallel.
+  pack that lie close together are fetched in one request; packs in parallel. Raises
+  if the store fails.
   """
+  @spec read(module, integer, [pos_integer]) :: %{pos_integer => body}
   def read(_repo, _folder_id, []), do: %{}
 
   def read(repo, folder_id, uids) do
@@ -342,7 +363,11 @@ defmodule Mailstore.Mailbox.Cold do
     )
   end
 
-  @doc "Delete the packs of weeks of policy `id` that ended on or before `cutoff`."
+  @doc """
+  Delete the packs of weeks of policy `id` that ended on or before `cutoff`. Returns how
+  many were deleted (0 without a cold store: they are kept and a warning is logged).
+  """
+  @spec delete_expired_packs(module, non_neg_integer, Date.t()) :: non_neg_integer
   def delete_expired_packs(repo, policy_id, %Date{} = cutoff) do
     %{rows: rows} =
       repo.query!(

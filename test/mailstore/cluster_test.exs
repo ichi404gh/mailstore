@@ -5,8 +5,8 @@ defmodule Mailstore.ClusterTest do
   node get its pushes, and accounts move when a node leaves or joins.
   """
   use Mailstore.DataCase, async: false
-  alias Mailstore.{Delivery, Mailbox}
   alias Mailstore.Core.NewMessage
+  alias Mailstore.{Delivery, Mailbox}
   alias Mailstore.Mailbox.{AccountServer, Placement}
 
   @moduletag :cluster

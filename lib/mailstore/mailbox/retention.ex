@@ -33,28 +33,42 @@ defmodule Mailstore.Mailbox.Retention do
 
   defmodule Policy do
     @moduledoc false
+    @type t :: %__MODULE__{
+            name: atom,
+            id: 0..32_767,
+            keep_days: pos_integer,
+            cold_after_days: non_neg_integer | nil
+          }
     defstruct [:name, :id, :keep_days, :cold_after_days]
   end
 
   @key {__MODULE__, :config}
 
+  @typedoc "The checked configuration: policies by id, and the policy id of each class."
+  @type config :: %{policies: [Policy.t()], by_class: tuple}
+
   @doc "All policies, by id."
+  @spec policies() :: [Policy.t()]
   def policies, do: config().policies
 
   @doc "Ids of all policies (the partitions that must exist)."
+  @spec ids() :: [0..32_767]
   def ids, do: Enum.map(policies(), & &1.id)
 
   @doc "Policy id for a message class (atom or its integer)."
+  @spec policy_id(atom | non_neg_integer) :: 0..32_767
   def policy_id(class) when is_atom(class), do: policy_id(MessageClass.to_int(class))
   def policy_id(class) when is_integer(class), do: elem(config().by_class, class)
 
   @doc "Policies whose bodies go to the cold tier."
+  @spec cold_policies() :: [Policy.t()]
   def cold_policies, do: Enum.filter(policies(), & &1.cold_after_days)
 
   @doc """
   Read and check the configuration (raises on a bad one) and cache it. Called at start;
   call again after changing the application environment.
   """
+  @spec load!() :: config
   def load! do
     config = build(Application.get_env(:mailstore, :retention, []))
     :persistent_term.put(@key, config)
@@ -69,6 +83,7 @@ defmodule Mailstore.Mailbox.Retention do
   end
 
   @doc false
+  @spec build(keyword) :: config
   def build(env) do
     policies =
       env

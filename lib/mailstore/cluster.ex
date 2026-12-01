@@ -17,8 +17,12 @@ defmodule Mailstore.Cluster do
 
   @scope :mailstore
 
+  @doc "The `:pg` scope that cluster members join."
+  @spec scope() :: atom
   def scope, do: @scope
 
+  @doc "Starts the `:pg` scope and the connector."
+  @spec start_link(term) :: Supervisor.on_start()
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
 
   @impl true
@@ -39,6 +43,8 @@ defmodule Mailstore.Cluster.Connector do
 
   @every 5_000
 
+  @doc false
+  @spec start_link(term) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @impl true
@@ -49,20 +55,20 @@ defmodule Mailstore.Cluster.Connector do
 
   @impl true
   def handle_info(:connect, connected) do
-    connected =
-      if Node.alive?() do
-        for n <- nodes(), n != node(), reduce: connected do
-          acc ->
-            up = Node.connect(n) == true
-            if up and not MapSet.member?(acc, n), do: Logger.info("cluster: connected to #{n}")
-            if up, do: MapSet.put(acc, n), else: MapSet.delete(acc, n)
-        end
-      else
-        connected
-      end
-
+    connected = if Node.alive?(), do: connect(connected), else: connected
     Process.send_after(self(), :connect, @every)
     {:noreply, connected}
+  end
+
+  # One round over the configured nodes; `connected` is the set that was up last round,
+  # so only new connections are logged.
+  defp connect(connected) do
+    for n <- nodes(), n != node(), reduce: connected do
+      acc ->
+        up = Node.connect(n) == true
+        if up and not MapSet.member?(acc, n), do: Logger.info("cluster: connected to #{n}")
+        if up, do: MapSet.put(acc, n), else: MapSet.delete(acc, n)
+    end
   end
 
   defp nodes, do: Application.get_env(:mailstore, :cluster, []) |> Keyword.get(:nodes, [])

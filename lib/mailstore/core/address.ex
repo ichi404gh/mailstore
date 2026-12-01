@@ -11,6 +11,11 @@ defmodule Mailstore.Core.Address do
   Never fails: unparsable pieces are skipped. Encoded words are passed through.
   """
 
+  @typedoc """
+  One ENVELOPE address: display name, source route (`adl`), local part (`mailbox`)
+  and domain (`host`). A missing local part or domain is `"MISSING_MAILBOX"` /
+  `"MISSING_DOMAIN"`, as Dovecot sends it; `host: nil` marks a group (see above).
+  """
   @type t :: %{name: binary | nil, adl: binary | nil, mailbox: binary | nil, host: binary | nil}
 
   @doc "Parse a header value into a list of `t:t/0`, group markers included."
@@ -19,6 +24,7 @@ defmodule Mailstore.Core.Address do
   def parse_list(value), do: value |> tokenize([]) |> items([])
 
   @doc "Addresses only (no group markers), e.g. for search."
+  @spec mailboxes(binary | nil) :: [t]
   def mailboxes(value), do: value |> parse_list() |> Enum.filter(&(&1.host != nil))
 
   ## Tokens: {:word, text} (atom or quoted string), {:comment, text}, {:literal, text}
@@ -147,7 +153,7 @@ defmodule Mailstore.Core.Address do
   # `@a,@b:` before the addr-spec.
   defp route(["@" | _] = tokens) do
     case Enum.split_while(tokens, &(&1 != ":")) do
-      {route, [":" | spec]} -> {route |> Enum.map(&token_text/1) |> Enum.join(), spec}
+      {route, [":" | spec]} -> {Enum.map_join(route, &token_text/1), spec}
       {_, []} -> {nil, tokens}
     end
   end
@@ -183,7 +189,7 @@ defmodule Mailstore.Core.Address do
   defp or_missing("", placeholder), do: placeholder
   defp or_missing(value, _placeholder), do: value
 
-  defp join(tokens), do: tokens |> Enum.map(&token_text/1) |> Enum.join()
+  defp join(tokens), do: Enum.map_join(tokens, &token_text/1)
 
   defp token_text({:word, text, _}), do: text
   defp token_text({:literal, text}), do: text

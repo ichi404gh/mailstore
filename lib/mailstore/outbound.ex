@@ -42,8 +42,19 @@ defmodule Mailstore.Outbound do
     large for the transport).
     """
     defexception [:message, :reason, transient: true]
+
+    @type t :: %__MODULE__{
+            __exception__: true,
+            message: String.t() | nil,
+            reason: term,
+            transient: boolean
+          }
   end
 
+  @typedoc """
+  A forward to an external target (`new/1`): the bytes to send, the envelope sender,
+  the target, the source account (where `key` is recorded) and the original recipient.
+  """
   @type forward :: %{
           account_id: integer,
           tenant_id: integer,
@@ -56,10 +67,16 @@ defmodule Mailstore.Outbound do
           received_at: DateTime.t() | nil
         }
 
+  @doc "`config :mailstore, :outbound`, the adapter's options included."
+  @spec config() :: keyword
   def config, do: Application.get_env(:mailstore, :outbound, [])
 
+  @doc "Whether outbound is configured on (`enabled: true`)."
+  @spec enabled?() :: boolean
   def enabled?, do: Keyword.get(config(), :enabled, false)
 
+  @doc "Starts the adapter's processes (`c:Mailstore.Outbound.Adapter.children/1`)."
+  @spec start_link(keyword) :: Supervisor.on_start()
   def start_link(opts \\ []), do: Supervisor.start_link(__MODULE__, opts, name: __MODULE__)
 
   @impl true
@@ -85,6 +102,7 @@ defmodule Mailstore.Outbound do
   Key of a forward: the delivery key and the target, 128 bits. Nil without a delivery
   key (such a forward is sent every time).
   """
+  @spec key(binary | nil, String.t()) :: <<_::128>> | nil
   def key(nil, _target), do: nil
 
   def key(delivery_key, target) do
@@ -129,7 +147,8 @@ defmodule Mailstore.Outbound do
     end
   end
 
-  @doc "Forwards that were not sent because outbound is off."
+  @doc "Report forwards that were not sent because outbound is off (telemetry only)."
+  @spec dropped([forward]) :: :ok
   def dropped([]), do: :ok
 
   def dropped(forwards),

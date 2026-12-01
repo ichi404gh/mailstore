@@ -35,14 +35,35 @@ defmodule Mailstore.Shards.Move do
   import Ecto.Query
   require Logger
 
-  alias Mailstore.{Repo, Shards}
+  alias Mailstore.Directory.Cache
   alias Mailstore.Directory.Schemas.Account
-  alias Mailstore.Mailbox.{AccountServer, Commands, Placement}
+  alias Mailstore.Mailbox.{AccountServer, Commands, Partitions, Placement}
   alias Mailstore.Mailbox.Schemas.{Folder, Message, MessageBody, Vanished}
+  alias Mailstore.{Repo, Shards}
 
   @chunk 500
 
-  @doc "Move `tenant_id` to shard `target_id`. Returns `{:ok, stats}`."
+  @typedoc """
+  What a move did: source and target shard, folders and messages bulk-copied, the
+  delta applied while frozen (new messages, flag changes, expunges), how long writes
+  were paused (`frozen_ms`) and the whole move took (`total_ms`).
+  """
+  @type stats :: %{
+          from: Shards.shard_id(),
+          to: Shards.shard_id(),
+          folders: non_neg_integer,
+          messages: non_neg_integer,
+          delta: %{new: non_neg_integer, flags: non_neg_integer, expunged: non_neg_integer},
+          frozen_ms: non_neg_integer,
+          total_ms: non_neg_integer
+        }
+
+  @doc """
+  Move `tenant_id` to shard `target_id`. Returns `{:ok, stats}`, or
+  `{:error, :already_there}` when the tenant is on that shard. Raises on failure (see
+  the module doc for the state it leaves).
+  """
+  @spec run(integer, Shards.shard_id()) :: {:ok, stats} | {:error, :already_there}
   def run(tenant_id, target_id) do
     source_id = current_shard(tenant_id)
 
@@ -54,7 +75,7 @@ defmodule Mailstore.Shards.Move do
       accounts = accounts_of(tenant_id)
 
       # No expiry on either shard while the tenant's rows are copied.
-      Mailstore.Mailbox.Partitions.with_maintenance_lock(
+      Partitions.with_maintenance_lock(
         [{source_id, source}, {target_id, target}],
         fn -> copy_and_switch(tenant_id, source_id, target_id, source, target, accounts) end
       )
@@ -89,29 +110,40 @@ defmodule Mailstore.Shards.Move do
     {:ok, stats}
   end
 
-  @doc "The switch: point the tenant at `target_id` and tell every node."
+  @doc """
+  The switch: point the tenant at `target_id` and tell every node (their caches
+  refresh, the tenant's account actors stop). `accounts` (the tenant's account ids)
+  is read from the directory when not given.
+  """
+  @spec finish(integer, Shards.shard_id(), [integer] | nil) :: :ok
   def finish(tenant_id, target_id, accounts \\ nil) do
     accounts = accounts || accounts_of(tenant_id)
 
-    Repo.query!("UPDATE tenants SET shard = $2, updated_at = now() WHERE id = $1", [
-      tenant_id,
-      target_id
-    ])
+    _ =
+      Repo.query!("UPDATE tenants SET shard = $2, updated_at = now() WHERE id = $1", [
+        tenant_id,
+        target_id
+      ])
 
     for n <- Placement.members(), do: :erpc.call(n, __MODULE__, :moved_local, [accounts], 30_000)
     :ok
   end
 
+  # Called on every node by `finish/3` (erpc).
   @doc false
+  @spec moved_local([integer]) :: :ok
   def moved_local(accounts) do
-    :ok = Mailstore.Directory.Cache.refresh()
+    :ok = Cache.refresh()
     AccountServer.stop_local(accounts)
   end
 
   @doc """
   Remove a moved tenant's rows from the shard it left. Refuses while the directory
-  still places the tenant there.
+  still places the tenant there: `{:error, :tenant_still_there}`. Only fenced folders
+  are removed. Returns `{:ok, %{folders: n}}`.
   """
+  @spec cleanup(integer, Shards.shard_id()) ::
+          {:ok, %{folders: non_neg_integer}} | {:error, :tenant_still_there}
   def cleanup(tenant_id, shard_id) do
     if current_shard(tenant_id) == shard_id do
       {:error, :tenant_still_there}
@@ -119,23 +151,22 @@ defmodule Mailstore.Shards.Move do
       repo = Shards.repo_for(shard_id)
       accounts = accounts_of(tenant_id)
 
-      {:ok, n} =
-        repo.transaction(fn ->
-          ids =
-            repo.all(
-              from(f in Folder, where: f.account_id in ^accounts and f.fenced, select: f.id)
-            )
-
-          for table <- ~w(message_bodies cold_bodies messages vanished),
-              do: repo.query!("DELETE FROM #{table} WHERE folder_id = ANY($1)", [ids])
-
-          repo.query!("DELETE FROM deliveries WHERE account_id = ANY($1)", [accounts])
-          repo.query!("DELETE FROM folders WHERE id = ANY($1)", [ids])
-          length(ids)
-        end)
-
+      {:ok, n} = repo.transaction(fn -> delete_fenced(repo, accounts) end)
       {:ok, %{folders: n}}
     end
+  end
+
+  # The accounts' fenced folders and everything in them, and their delivery keys.
+  defp delete_fenced(repo, accounts) do
+    ids =
+      repo.all(from(f in Folder, where: f.account_id in ^accounts and f.fenced, select: f.id))
+
+    for table <- ~w(message_bodies cold_bodies messages vanished),
+        do: repo.query!("DELETE FROM #{table} WHERE folder_id = ANY($1)", [ids])
+
+    repo.query!("DELETE FROM deliveries WHERE account_id = ANY($1)", [accounts])
+    repo.query!("DELETE FROM folders WHERE id = ANY($1)", [ids])
+    length(ids)
   end
 
   defp accounts_of(tenant_id),
@@ -167,7 +198,7 @@ defmodule Mailstore.Shards.Move do
     if oldest do
       from = DateTime.to_date(oldest)
       weeks = div(Date.diff(Date.utc_today(), from), 7) + 13
-      Mailstore.Mailbox.Partitions.ensure(target, from, weeks)
+      Partitions.ensure(target, from, weeks)
     end
 
     %{rows: [[first_day]]} =
@@ -254,7 +285,9 @@ defmodule Mailstore.Shards.Move do
           [fid]
         )
 
-      for chunk <- Enum.chunk_every(rows, 5_000) do
+      rows
+      |> Enum.chunk_every(5_000)
+      |> Enum.each(fn chunk ->
         target.query!(
           """
           INSERT INTO cold_bodies (folder_id, uid, stored_at, retention, pack_id, "offset", length, codec)
@@ -264,7 +297,7 @@ defmodule Mailstore.Shards.Move do
           """,
           columns(chunk)
         )
-      end
+      end)
     end
 
     :ok
@@ -353,27 +386,13 @@ defmodule Mailstore.Shards.Move do
         end
 
         gone = source.all(from(v in Vanished, where: v.folder_id == ^f.id and v.modseq > ^modseq))
-        gone_uids = Enum.map(gone, & &1.uid)
-
-        if gone_uids != [] do
-          for table <- ~w(message_bodies cold_bodies messages) do
-            target.query!("DELETE FROM #{table} WHERE folder_id = $1 AND uid = ANY($2)", [
-              f.id,
-              gone_uids
-            ])
-          end
-
-          insert(target, Vanished, Enum.map(gone, &fields(&1, Vanished)),
-            on_conflict: {:replace, [:modseq]},
-            conflict_target: [:folder_id, :uid]
-          )
-        end
+        expunge(target, f.id, gone)
 
         %{
           acc
           | new: acc.new + new,
             flags: acc.flags + length(changed),
-            expunged: acc.expunged + length(gone_uids)
+            expunged: acc.expunged + length(gone)
         }
       end)
 
@@ -386,6 +405,26 @@ defmodule Mailstore.Shards.Move do
     )
 
     stats
+  end
+
+  # Messages expunged on the source since the snapshot (its `vanished` rows): deleted on
+  # the target, and their `vanished` rows copied.
+  defp expunge(_target, _folder_id, []), do: :ok
+
+  defp expunge(target, folder_id, gone) do
+    gone_uids = Enum.map(gone, & &1.uid)
+
+    for table <- ~w(message_bodies cold_bodies messages) do
+      target.query!("DELETE FROM #{table} WHERE folder_id = $1 AND uid = ANY($2)", [
+        folder_id,
+        gone_uids
+      ])
+    end
+
+    insert(target, Vanished, Enum.map(gone, &fields(&1, Vanished)),
+      on_conflict: {:replace, [:modseq]},
+      conflict_target: [:folder_id, :uid]
+    )
   end
 
   defp insert(_repo, _schema, [], _opts), do: :ok

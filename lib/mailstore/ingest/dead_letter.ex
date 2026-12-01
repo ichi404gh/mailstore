@@ -8,6 +8,8 @@ defmodule Mailstore.Ingest.DeadLetter do
 
   @client :mailstore_ingest_dead_letter
 
+  @doc "The brod client the dead-letter topic is written with."
+  @spec child_spec(Mailstore.Ingest.hosts()) :: Supervisor.child_spec()
   def child_spec(hosts) do
     %{
       id: __MODULE__,
@@ -15,6 +17,11 @@ defmodule Mailstore.Ingest.DeadLetter do
     }
   end
 
+  @doc """
+  Write a failed pipeline message to `topic`, with `reason` in its `x-error` header.
+  Always `:ok`: a dead letter that cannot be written is logged, not retried.
+  """
+  @spec publish(String.t(), Broadway.Message.t(), String.t()) :: :ok
   def publish(topic, message, reason) do
     meta = message.metadata
 

@@ -8,8 +8,16 @@ defmodule Mailstore.Imap.Parser do
   `BODY.PEEK[HEADER.FIELDS (FROM TO)]<0.100>` stay one token.
   """
 
+  @typedoc "An argument: atom (bare word), string (quoted or literal), parenthesized list."
   @type token :: {:atom, binary} | {:string, binary} | {:list, [token]}
 
+  @doc """
+  Splits a command into tag, command name (uppercased; `"UID FETCH"` etc. for UID
+  commands) and argument tokens. A trailing CRLF is optional.
+
+  Errors carry the tag when one could be read (for a tagged BAD, else `* BAD`) and
+  the reason.
+  """
   @spec parse(binary) :: {:ok, binary, binary, [token]} | {:error, binary | nil, binary}
   def parse(command) do
     command = strip_crlf(command)
@@ -32,6 +40,7 @@ defmodule Mailstore.Imap.Parser do
     end
   end
 
+  @doc "Tokens of a whole string, e.g. a command's arguments; lists must be balanced."
   @spec tokenize(binary) :: {:ok, [token]} | {:error, binary}
   def tokenize(bin) do
     case items(bin, [], false) do

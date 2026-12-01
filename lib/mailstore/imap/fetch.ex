@@ -13,11 +13,26 @@ defmodule Mailstore.Imap.Fetch do
   message by the offsets in that tree.
   """
   alias Mailstore.Core.Mime
-  alias Mailstore.Imap.Format
+  alias Mailstore.Imap.{Format, Parser}
 
+  @typedoc """
+  What a section selects: the whole entity, its header, its text, its MIME header
+  (part paths only), or header lines by field name (lowercase).
+  """
   @type kind ::
           :full | :header | :text | :mime | {:fields, [binary]} | {:fields_not, [binary]}
+
+  @typedoc "A body section: part path (`[]` for the whole message) and what to take."
   @type section :: {path :: [pos_integer], kind}
+
+  @typedoc "Byte range `<start.len>` of a partial fetch, or nil for all of it."
+  @type partial :: nil | {start :: non_neg_integer, len :: non_neg_integer}
+
+  @typedoc """
+  A parsed data item. RFC822 / RFC822.HEADER / RFC822.TEXT are body items too
+  (RFC822.HEADER never sets `\\Seen`); `name` is the item as the response labels it.
+  `:body_structure` is BODY (non-extensible), `:bodystructure` is BODYSTRUCTURE.
+  """
   @type item ::
           :uid
           | :flags
@@ -26,10 +41,19 @@ defmodule Mailstore.Imap.Fetch do
           | :envelope
           | :body_structure
           | :bodystructure
-          | {:body, peek :: boolean, section, partial :: nil | {non_neg_integer, pos_integer},
-             name :: binary}
+          | {:body, peek :: boolean, section, partial, name :: binary}
 
-  @spec parse([Mailstore.Imap.Parser.token()]) :: {:ok, [item]} | {:error, binary}
+  @typedoc """
+  A `Mailstore.Mailbox.fetch_meta/4` row: `:uid`, `:flags` and whatever the items
+  read (`:internal_date`, `:size`, `:envelope`, `:bodystructure`).
+  """
+  @type message :: %{required(:uid) => pos_integer, optional(atom) => term}
+
+  @doc """
+  Data items of a FETCH: one item or a parenthesized list, macros expanded in place.
+  Errors carry the text for a BAD reply.
+  """
+  @spec parse([Parser.token()]) :: {:ok, [item]} | {:error, binary}
   def parse([{:list, tokens}]), do: parse_items(tokens)
   def parse(tokens), do: parse_items(tokens)
 
@@ -49,6 +73,8 @@ defmodule Mailstore.Imap.Fetch do
     end)
   end
 
+  # A flat keyword table: its branches are not logic to split up.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp item(a) do
     case String.upcase(a) do
       "UID" -> {:ok, [:uid]}
@@ -76,13 +102,8 @@ defmodule Mailstore.Imap.Fetch do
         [spec | partial] = rest
 
         with {:ok, section, label} <- section(spec) do
-          partial =
-            case partial do
-              [start, len] -> {String.to_integer(start), String.to_integer(len)}
-              _ -> nil
-            end
-
-          name = "BODY[#{label}]" <> if(partial, do: "<#{elem(partial, 0)}>", else: "")
+          partial = partial(partial)
+          name = "BODY[#{label}]" <> origin(partial)
           {:ok, [{:body, String.upcase(kind) == "BODY.PEEK", section, partial, name}]}
         end
 
@@ -90,6 +111,13 @@ defmodule Mailstore.Imap.Fetch do
         {:error, "Unknown fetch item #{a}"}
     end
   end
+
+  defp partial([start, len]), do: {String.to_integer(start), String.to_integer(len)}
+  defp partial(_), do: nil
+
+  # The response names a partial fetch by its start only: BODY[]<0> (RFC 3501 7.4.2).
+  defp origin(nil), do: ""
+  defp origin({start, _len}), do: "<#{start}>"
 
   # "1.2.HEADER.FIELDS (FROM)" -> {[1, 2], {:fields, ["from"]}}
   defp section(spec) do
@@ -138,10 +166,16 @@ defmodule Mailstore.Imap.Fetch do
     end
   end
 
+  @doc "Any body section: the raw bytes must be read."
+  @spec needs_body?([item]) :: boolean
   def needs_body?(items), do: Enum.any?(items, &match?({:body, _, _, _, _}, &1))
+
+  @doc "Any non-PEEK body section: fetching sets `\\Seen` (RFC 3501 6.4.5)."
+  @spec sets_seen?([item]) :: boolean
   def sets_seen?(items), do: Enum.any?(items, &match?({:body, false, _, _, _}, &1))
 
   @doc "BODY/BODYSTRUCTURE or a part section: the rows must carry the MIME tree."
+  @spec needs_structure?([item]) :: boolean
   def needs_structure?(items) do
     Enum.any?(items, fn
       i when i in [:body_structure, :bodystructure] -> true
@@ -154,6 +188,7 @@ defmodule Mailstore.Imap.Fetch do
   One `* n FETCH (...)` line. `msg` is a `Mailbox.fetch_meta/4` row, `raw` the bytes or
   nil. A row without a stored MIME tree gets one parsed from `raw`.
   """
+  @spec render(pos_integer, [item], message, binary | nil) :: iodata
   def render(seq, items, msg, raw) do
     tree = Map.get(msg, :bodystructure) || (raw && needs_structure?(items) && Mime.parse(raw))
 
@@ -194,8 +229,9 @@ defmodule Mailstore.Imap.Fetch do
 
   @doc """
   Bytes of a section, or nil when the part does not exist. Top-level sections work
-  on the raw bytes alone; part paths need the MIME tree.
+  on the raw bytes alone; part paths need the MIME tree (a `Mailstore.Core.Mime` node).
   """
+  @spec extract(binary, map | nil, section) :: binary | nil
   def extract(raw, _tree, {[], kind}), do: extract(raw, kind)
 
   def extract(raw, tree, {path, kind}) do
@@ -221,6 +257,8 @@ defmodule Mailstore.Imap.Fetch do
     do: extract(Mime.slice(raw, msg["h"]), fields)
 
   @doc false
+  # A top-level section of a message (or of an encapsulated message's bytes).
+  @spec extract(binary, kind) :: binary
   def extract(raw, :full), do: raw
   def extract(raw, :header), do: raw |> split() |> elem(0)
   def extract(raw, :text), do: raw |> split() |> elem(1)

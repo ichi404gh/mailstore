@@ -29,18 +29,23 @@ defmodule Mailstore.Ingest.Record do
   @type t :: %__MODULE__{
           rcpt: String.t(),
           raw: binary,
-          class: atom,
+          class: :spam_test | :warmup | :other,
           key: <<_::128>>,
           received_at: DateTime.t() | nil,
           sender: String.t() | nil
         }
 
+  @doc """
+  Parse a record of the inbound topic. `{:error, reason}` (a readable string, for the
+  dead-letter topic) for anything that is not a JSON object with a non-empty
+  `envelope_content` and an `rcp_email` address.
+  """
   @spec parse(binary) :: {:ok, t} | {:error, String.t()}
   def parse(json) do
     with {:ok, %{} = doc} <- decode(json),
          {:ok, content} <- fetch_string(doc, "envelope_content"),
          {:ok, rcpt} <- fetch_string(doc, "rcp_email"),
-         true <- String.contains?(rcpt, "@") || {:error, "rcp_email is not an address"} do
+         :ok <- check_address(rcpt) do
       rcpt = rcpt |> String.trim() |> String.downcase()
       raw = bytes(content)
 
@@ -56,9 +61,15 @@ defmodule Mailstore.Ingest.Record do
     end
   end
 
+  @doc "The delivery key of `raw` for `rcpt` (see the module doc): 16 bytes."
+  @spec key(String.t(), binary) :: <<_::128>>
   def key(rcpt, raw) do
     <<key::binary-16, _::binary>> = :crypto.hash(:sha256, [rcpt, 0, raw])
     key
+  end
+
+  defp check_address(rcpt) do
+    if String.contains?(rcpt, "@"), do: :ok, else: {:error, "rcp_email is not an address"}
   end
 
   defp bytes(content) do

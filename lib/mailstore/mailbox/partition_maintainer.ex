@@ -16,9 +16,15 @@ defmodule Mailstore.Mailbox.PartitionMaintainer do
   use GenServer
   require Logger
 
+  alias Mailstore.Mailbox
+  alias Mailstore.Mailbox.{Cold, Partitions}
+  alias Mailstore.Shards
+
   @every :timer.hours(12)
   @retry :timer.minutes(1)
 
+  @doc "Started by `Mailstore.Mailbox.Supervisor`; makes the partitions before returning."
+  @spec start_link(term) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @impl true
@@ -42,19 +48,19 @@ defmodule Mailstore.Mailbox.PartitionMaintainer do
   end
 
   def handle_info(:maintain, state) do
-    for repo <- Mailstore.Shards.all() do
+    Enum.each(Shards.all(), fn repo ->
       try do
         days = Application.get_env(:mailstore, :delivery_dedup_days, 8)
         cutoff = Date.add(Date.utc_today(), -days)
-        Mailstore.Mailbox.Partitions.drop_deliveries_before(repo, cutoff)
+        Partitions.drop_deliveries_before(repo, cutoff)
       rescue
         e -> Logger.warning("dropping old deliveries skipped: #{Exception.message(e)}")
       end
-    end
+    end)
 
     if Keyword.get(Application.get_env(:mailstore, :retention, []), :schedule, true) do
       try do
-        {:ok, %{weeks: weeks, folder_updates: n}} = Mailstore.Mailbox.apply_retention()
+        {:ok, %{weeks: weeks, folder_updates: n}} = Mailbox.apply_retention()
 
         if weeks != [],
           do: Logger.info("retention: dropped #{inspect(weeks)}, #{n} folder updates")
@@ -63,7 +69,7 @@ defmodule Mailstore.Mailbox.PartitionMaintainer do
       end
 
       try do
-        {:ok, cold} = Mailstore.Mailbox.Cold.run()
+        {:ok, cold} = Cold.run()
         if cold.packs > 0, do: Logger.info("cold tier: #{inspect(cold)}")
       rescue
         e -> Logger.warning("cold tier run failed: #{Exception.message(e)}")
@@ -76,9 +82,9 @@ defmodule Mailstore.Mailbox.PartitionMaintainer do
   # Every shard; one that fails is tried again in a minute, the others are not held up.
   defp ensure_partitions do
     failed =
-      Enum.reject(Mailstore.Shards.all(), fn repo ->
+      Enum.reject(Shards.all(), fn repo ->
         try do
-          Mailstore.Mailbox.Partitions.ensure(repo)
+          Partitions.ensure(repo)
         rescue
           e ->
             Logger.warning(
@@ -89,7 +95,7 @@ defmodule Mailstore.Mailbox.PartitionMaintainer do
         end
       end)
 
-    if failed != [], do: Process.send_after(self(), :partitions, @retry)
+    _timer = if failed != [], do: Process.send_after(self(), :partitions, @retry)
     :ok
   end
 end

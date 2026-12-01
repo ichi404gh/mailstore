@@ -19,14 +19,41 @@ defmodule Mailstore.Mailbox.Commands do
   changed) so the actor can refresh its in-memory view without another query.
   """
   import Bitwise
-  alias Mailstore.Core.{BodyCodec, Flags}
-  alias Mailstore.Mailbox.Retention
+  alias Mailstore.Core.{BodyCodec, Flags, NewMessage}
+  alias Mailstore.Mailbox.AccountServer.{FolderCache, State}
+  alias Mailstore.Mailbox.{Cold, Retention}
   alias Mailstore.Mailbox.Schemas.{Message, MessageBody}
 
   @counters "uidnext, highest_modseq, messages_count, unseen_count"
   @move_lock 7001
 
-  @doc "Append messages to a folder. Returns {uids, counters}."
+  @typedoc "Outcome of one `deliver/3` item, in item order."
+  @type delivery_result ::
+          {:stored, folder_id :: integer, uid :: pos_integer}
+          | :duplicate
+          | :marked
+          | {:failed, :no_such_folder}
+
+  @typedoc """
+  What `deliver/3` stored in one folder, for the account actor
+  (`Mailstore.Mailbox.AccountServer.delivered/2`): new UIDs ascending, the unseen ones
+  among them, their keywords, and the folder counters after the batch.
+  """
+  @type folder_update :: %{
+          account_id: integer,
+          folder_id: integer,
+          uids: [pos_integer, ...],
+          unseen: [pos_integer],
+          keywords: [String.t()],
+          counters: State.counters()
+        }
+
+  @doc """
+  Append messages (at least one) to a folder. Returns {uids, counters}. Option:
+  `:stored_at` (default now). Raises `Mailstore.Shards.TenantMoved` on a fenced folder.
+  """
+  @spec append(module, integer, integer, [NewMessage.t(), ...], keyword) ::
+          {[pos_integer, ...], State.counters()}
   def append(repo, folder_id, tenant_id, msgs, opts \\ []) when msgs != [] do
     stored_at = Keyword.get(opts, :stored_at, DateTime.utc_now())
     n = length(msgs)
@@ -81,6 +108,8 @@ defmodule Mailstore.Mailbox.Commands do
   uid}`, `:duplicate`, `:marked` or `{:failed, :no_such_folder}`), and one update per folder that
   got messages: `%{account_id, folder_id, uids, unseen, keywords, counters}`.
   """
+  @spec deliver(module, [Mailstore.Mailbox.delivery_item()], keyword) ::
+          {[delivery_result], [folder_update]}
   def deliver(repo, items, opts \\ []) do
     stored_at = Keyword.get(opts, :stored_at, DateTime.utc_now())
     items = Enum.with_index(items)
@@ -189,21 +218,24 @@ defmodule Mailstore.Mailbox.Commands do
     recorded = MapSet.new(rows, fn [a, k] -> {a, k} end)
 
     {keep, dups, _taken} =
-      Enum.reduce(items, {[], [], MapSet.new()}, fn {item, _i} = entry, {keep, dups, taken} ->
-        case item[:key] do
-          nil ->
-            {[entry | keep], dups, taken}
-
-          key ->
-            id = {item.account_id, key}
-
-            if MapSet.member?(recorded, id) and not MapSet.member?(taken, id),
-              do: {[entry | keep], dups, MapSet.put(taken, id)},
-              else: {keep, [entry | dups], taken}
-        end
-      end)
+      Enum.reduce(items, {[], [], MapSet.new()}, &keep_or_dup(&1, recorded, &2))
 
     {Enum.reverse(keep), Enum.reverse(dups)}
+  end
+
+  # `taken`: keys already kept once in this batch.
+  defp keep_or_dup({item, _i} = entry, recorded, {keep, dups, taken}) do
+    case item[:key] do
+      nil ->
+        {[entry | keep], dups, taken}
+
+      key ->
+        id = {item.account_id, key}
+
+        if MapSet.member?(recorded, id) and not MapSet.member?(taken, id),
+          do: {[entry | keep], dups, MapSet.put(taken, id)},
+          else: {keep, [entry | dups], taken}
+    end
   end
 
   # %{{account_id, folder_name} => folder_id}, rows locked in id order.
@@ -314,8 +346,18 @@ defmodule Mailstore.Mailbox.Commands do
 
   @doc """
   STORE: change flags on `uids`. One new MODSEQ per command, assigned only to
-  messages whose flags actually change. Returns {[%{uid, mask, keywords}], modseq, counters}.
+  messages whose flags actually change. Returns {[%{uid, mask, keywords}], modseq,
+  counters}, or `{[], nil, nil}` when no flag changed.
   """
+  @spec store_flags(
+          module,
+          integer,
+          [pos_integer],
+          :add | :remove | :replace,
+          non_neg_integer,
+          [String.t()]
+        ) ::
+          {[FolderCache.flag_change(), ...], pos_integer, State.counters()} | {[], nil, nil}
   def store_flags(repo, folder_id, uids, op, mask, keywords)
       when op in [:add, :remove, :replace] do
     modseq = lock_next_modseq(repo, folder_id)
@@ -387,8 +429,11 @@ defmodule Mailstore.Mailbox.Commands do
 
   @doc """
   EXPUNGE / UID EXPUNGE: remove messages flagged \\Deleted (optionally only within
-  `uids`), log them in `vanished`. Returns {expunged_uids, modseq, counters}.
+  `uids`), log them in `vanished`. Returns {expunged_uids, modseq, counters}, or
+  `{[], nil, nil}` when nothing was expunged.
   """
+  @spec expunge(module, integer, [pos_integer] | :all) ::
+          {[pos_integer, ...], pos_integer, State.counters()} | {[], nil, nil}
   def expunge(repo, folder_id, uids \\ :all) do
     modseq = lock_next_modseq(repo, folder_id)
     {uid_filter, params} = if uids == :all, do: {"", []}, else: {"AND uid = ANY($3)", [uids]}
@@ -442,8 +487,11 @@ defmodule Mailstore.Mailbox.Commands do
 
   @doc """
   COPY within one tenant, server-side (bodies never leave the database).
-  Returns {[{src_uid, dst_uid}], dst_counters}.
+  Returns {[{src_uid, dst_uid}], dst_counters}, or `{[], nil}` when none of `uids`
+  exists. Option: `:stored_at` (default now).
   """
+  @spec copy(module, integer, [pos_integer], integer, keyword) ::
+          {[{pos_integer, pos_integer}, ...], State.counters()} | {[], nil}
   def copy(repo, src_folder_id, uids, dst_folder_id, opts \\ []) do
     stored_at = Keyword.get(opts, :stored_at, DateTime.utc_now())
 
@@ -514,32 +562,37 @@ defmodule Mailstore.Mailbox.Commands do
       cold_src =
         for {src, dst} <- Enum.zip(src_uids, dst_uids), not MapSet.member?(copied, dst), do: src
 
-      if cold_src != [] do
-        %{rows: policies} =
-          repo.query!(
-            "SELECT uid, retention FROM messages WHERE folder_id = $1 AND uid = ANY($2)",
-            [src_folder_id, cold_src]
-          )
-
-        policy = Map.new(policies, fn [uid, r] -> {uid, r} end)
-
-        rows =
-          for {src, {codec, data}} <- Mailstore.Mailbox.Cold.read(repo, src_folder_id, cold_src) do
-            %{
-              folder_id: dst_folder_id,
-              uid: dst_of[src],
-              stored_at: stored_at,
-              retention: policy[src],
-              codec: codec,
-              data: data
-            }
-          end
-
-        for chunk <- Enum.chunk_every(rows, 1_000), do: repo.insert_all(MessageBody, chunk)
-      end
+      if cold_src != [],
+        do: copy_cold_bodies(repo, src_folder_id, cold_src, dst_folder_id, dst_of, stored_at)
 
       {Enum.zip(src_uids, first_uid..(first_uid + k - 1)//1), counters}
     end
+  end
+
+  # Bodies of `cold_src` (source UIDs) from the cold tier into `message_bodies` of the
+  # destination, under `dst_of[src_uid]`, keeping each message's retention policy.
+  defp copy_cold_bodies(repo, src_folder_id, cold_src, dst_folder_id, dst_of, stored_at) do
+    %{rows: policies} =
+      repo.query!(
+        "SELECT uid, retention FROM messages WHERE folder_id = $1 AND uid = ANY($2)",
+        [src_folder_id, cold_src]
+      )
+
+    policy = Map.new(policies, fn [uid, r] -> {uid, r} end)
+
+    rows =
+      for {src, {codec, data}} <- Cold.read(repo, src_folder_id, cold_src) do
+        %{
+          folder_id: dst_folder_id,
+          uid: dst_of[src],
+          stored_at: stored_at,
+          retention: policy[src],
+          codec: codec,
+          data: data
+        }
+      end
+
+    rows |> Enum.chunk_every(1_000) |> Enum.each(&repo.insert_all(MessageBody, &1))
   end
 
   ## Folders
@@ -549,6 +602,7 @@ defmodule Mailstore.Mailbox.Commands do
   `folder_uidvalidity` sequence, so a name created again never reuses an old value.
   New folders are not subscribed: clients subscribe themselves (as with Dovecot).
   """
+  @spec create_folders(module, integer, integer, [String.t(), ...]) :: :ok
   def create_folders(repo, tenant_id, account_id, names) when names != [] do
     # New rows lock nothing: a tenant move takes this lock exclusively instead.
     repo.query!("SELECT pg_advisory_xact_lock_shared(#{@move_lock}, $1::int)", [tenant_id])
@@ -574,6 +628,7 @@ defmodule Mailstore.Mailbox.Commands do
   end
 
   @doc "SUBSCRIBE / UNSUBSCRIBE. Subscriptions belong to existing folders only."
+  @spec set_subscribed(module, integer, boolean) :: :ok
   def set_subscribed(repo, folder_id, on?) do
     lock_next_modseq(repo, folder_id)
     repo.query!("UPDATE folders SET subscribed = $2 WHERE id = $1", [folder_id, on?])
@@ -581,6 +636,7 @@ defmodule Mailstore.Mailbox.Commands do
   end
 
   @doc "DELETE: the folder with all its messages, bodies and expunge log."
+  @spec delete_folder(module, integer) :: :ok
   def delete_folder(repo, folder_id) do
     lock_next_modseq(repo, folder_id)
 
@@ -595,6 +651,7 @@ defmodule Mailstore.Mailbox.Commands do
   RENAME: the folder and everything inside it move under the new name; ids, UIDs and
   UIDVALIDITY stay. Returns [{folder_id, new_name}].
   """
+  @spec rename_folder(module, integer, String.t(), String.t()) :: [{integer, String.t()}]
   def rename_folder(repo, account_id, old, new) do
     %{rows: locked} =
       repo.query!(
@@ -636,10 +693,12 @@ defmodule Mailstore.Mailbox.Commands do
   defp one_unfenced!(%{rows: [row]}), do: row
   defp one_unfenced!(%{rows: []}), do: moved!()
 
+  @spec moved!() :: no_return()
   defp moved!,
     do: raise(Mailstore.Shards.TenantMoved, "the tenant was moved to another shard")
 
   @doc "Advisory lock class of tenant moves (`Mailstore.Shards.Move`)."
+  @spec move_lock() :: integer
   def move_lock, do: @move_lock
 
   defp update_counters(repo, folder_id, set_sql, params) do

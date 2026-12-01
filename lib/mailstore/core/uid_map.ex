@@ -24,12 +24,37 @@ defmodule Mailstore.Core.UidMap do
   """
   defstruct kind: :ranges, firsts: {}, lasts: {}, starts: {}, uids: {}, size: 0
 
-  @type t :: %__MODULE__{}
+  @type uid :: pos_integer
 
-  @doc "From any list or range of UIDs (sorted or not, duplicates allowed)."
+  @typedoc """
+  The map. Tuples cannot be typed by element: `firsts`, `lasts` (UIDs) and `starts`
+  (sequence numbers) hold one entry per run and are used for `:ranges`; `uids` holds
+  every UID, ascending, for `:plain`. The fields of the other kind are empty. `size`
+  is the number of UIDs.
+  """
+  @type t :: %__MODULE__{
+          kind: :ranges | :plain,
+          firsts: tuple,
+          lasts: tuple,
+          starts: tuple,
+          uids: tuple,
+          size: non_neg_integer
+        }
+
+  @doc """
+  From any list or range of UIDs (sorted or not, duplicates allowed).
+
+      iex> map = Mailstore.Core.UidMap.new([7, 1, 2, 3, 3])
+      iex> Mailstore.Core.UidMap.ranges(map)
+      [{1, 3}, {7, 7}]
+      iex> {Mailstore.Core.UidMap.uid(map, 4), Mailstore.Core.UidMap.seq(map, 7)}
+      {7, 4}
+  """
+  @spec new(Enumerable.t(uid)) :: t
   def new(uids), do: uids |> Enum.sort() |> Enum.dedup() |> to_ranges() |> from_ranges()
 
   @doc "From ascending, non-overlapping `{first, last}` runs (e.g. straight from SQL)."
+  @spec from_ranges([{uid, uid}]) :: t
   def from_ranges(ranges) do
     ranges = merge_adjacent(ranges)
     runs = length(ranges)
@@ -54,22 +79,30 @@ defmodule Mailstore.Core.UidMap do
     end
   end
 
+  @doc "Number of UIDs: the highest sequence number."
+  @spec size(t) :: non_neg_integer
   def size(%__MODULE__{size: size}), do: size
 
+  @doc "The UIDs as ascending `{first, last}` runs, adjacent runs merged."
+  @spec ranges(t) :: [{uid, uid}]
   def ranges(%__MODULE__{kind: :ranges, firsts: f, lasts: l}),
     do: Enum.zip(Tuple.to_list(f), Tuple.to_list(l))
 
   def ranges(%__MODULE__{kind: :plain, uids: u}), do: u |> Tuple.to_list() |> to_ranges()
 
-  @doc "All UIDs (one entry per message: avoid on hot paths for big folders)."
+  @doc "All UIDs, ascending (one entry per message: avoid on hot paths for big folders)."
+  @spec to_list(t) :: [uid]
   def to_list(%__MODULE__{kind: :plain, uids: u}), do: Tuple.to_list(u)
   def to_list(map), do: Enum.flat_map(ranges(map), fn {a, b} -> Enum.to_list(a..b) end)
 
+  @doc "Highest UID, or 0 if empty."
+  @spec max_uid(t) :: non_neg_integer
   def max_uid(%__MODULE__{size: 0}), do: 0
   def max_uid(%__MODULE__{kind: :ranges, lasts: l}), do: elem(l, tuple_size(l) - 1)
   def max_uid(%__MODULE__{kind: :plain, uids: u}), do: elem(u, tuple_size(u) - 1)
 
   @doc "UID at sequence number `seq` (1-based), or nil."
+  @spec uid(t, integer) :: uid | nil
   def uid(%__MODULE__{size: size}, seq) when seq < 1 or seq > size, do: nil
   def uid(%__MODULE__{kind: :plain, uids: u}, seq), do: elem(u, seq - 1)
 
@@ -78,7 +111,8 @@ defmodule Mailstore.Core.UidMap do
     elem(f, i) + seq - elem(s, i)
   end
 
-  @doc "Sequence number of `uid`, or nil."
+  @doc "Sequence number of `uid`, or nil if it is not in the map."
+  @spec seq(t, integer) :: pos_integer | nil
   def seq(%__MODULE__{size: 0}, _uid), do: nil
 
   def seq(%__MODULE__{kind: :plain, uids: u}, uid) do
@@ -114,6 +148,7 @@ defmodule Mailstore.Core.UidMap do
   end
 
   @doc "UIDs of the map within `lo..hi`, ascending, without walking the whole folder."
+  @spec uids_between(t, integer, integer) :: [uid]
   def uids_between(_map, lo, hi) when lo > hi, do: []
 
   def uids_between(%__MODULE__{kind: :plain, uids: u}, lo, hi) do
@@ -141,7 +176,11 @@ defmodule Mailstore.Core.UidMap do
     end
   end
 
-  @doc "Add new UIDs. Already-known ones are ignored, so repeated pushes are harmless."
+  @doc """
+  Add new UIDs. Only those above `max_uid/1` are taken (new mail), so already-known
+  ones are ignored and repeated pushes are harmless.
+  """
+  @spec append(t, [uid]) :: t
   def append(map, uids) do
     max = max_uid(map)
 
@@ -155,6 +194,7 @@ defmodule Mailstore.Core.UidMap do
   Add UIDs anywhere (a message that lost \\Seen goes back into the unseen set).
   Already-present ones are ignored. For new mail at the end, `append/2` is cheaper.
   """
+  @spec put(t, [uid]) :: t
   def put(map, uids) do
     case uids |> Enum.reject(&seq(map, &1)) |> Enum.sort() |> Enum.dedup() do
       [] -> map
@@ -175,7 +215,14 @@ defmodule Mailstore.Core.UidMap do
   @doc """
   Remove UIDs. Returns the sequence numbers they had, in descending order: sending
   EXPUNGE responses in that order keeps every number valid when the client applies them.
+  UIDs not in the map are ignored.
+
+      iex> map = Mailstore.Core.UidMap.new(1..5)
+      iex> {seqs, map} = Mailstore.Core.UidMap.remove(map, [2, 4, 9])
+      iex> {seqs, Mailstore.Core.UidMap.to_list(map)}
+      {[4, 2], [1, 3, 5]}
   """
+  @spec remove(t, [integer]) :: {[pos_integer], t}
   def remove(map, uids) do
     gone = uids |> Enum.filter(&seq(map, &1)) |> Enum.sort() |> Enum.dedup()
 

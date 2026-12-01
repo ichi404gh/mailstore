@@ -4,22 +4,31 @@ defmodule Mailstore.Imap.Format do
 
   @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
 
-  @doc "nstring: NIL, a quoted string when safe, otherwise a literal."
+  @doc """
+  nstring: NIL, a quoted string when safe (printable ASCII, at most 1 KiB), otherwise
+  a literal.
+  """
+  @spec string(binary | nil) :: iodata
   def string(nil), do: "NIL"
 
   def string(s) when is_binary(s) do
     if quotable?(s), do: [?", escape(s), ?"], else: literal(s)
   end
 
+  @doc "A literal: `{size}` CRLF and the bytes as they are."
+  @spec literal(binary) :: iodata
   def literal(s), do: ["{", Integer.to_string(byte_size(s)), "}\r\n", s]
 
   defp quotable?(s), do: byte_size(s) <= 1024 and s =~ ~r/^[\x20-\x7e]*$/
 
   defp escape(s), do: s |> String.replace("\\", "\\\\") |> String.replace(~s("), ~s(\\"))
 
+  @doc "A parenthesized flag list: `(\\Seen $Work)`. Flags are atoms, sent unquoted."
+  @spec flags([String.t()]) :: iodata
   def flags(list), do: ["(", Enum.join(list, " "), ")"]
 
-  @doc ~s(date-time: "20-Nov-2026 12:00:00 +0000")
+  @doc ~s(date-time, quoted and always in UTC: "20-Nov-2026 12:00:00 +0000")
+  @spec datetime(DateTime.t()) :: iodata
   def datetime(%DateTime{} = dt) do
     dt = DateTime.shift_zone!(dt, "Etc/UTC")
 
@@ -41,7 +50,8 @@ defmodule Mailstore.Imap.Format do
     ]
   end
 
-  @doc "date-time from APPEND, e.g. \" 5-Nov-2026 12:00:00 +0300\"."
+  @doc "date-time from APPEND, e.g. \" 5-Nov-2026 12:00:00 +0300\", as a UTC `DateTime`."
+  @spec parse_datetime(binary) :: {:ok, DateTime.t()} | :error
   def parse_datetime(s) do
     re = ~r/^\s?(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$/
 
@@ -57,6 +67,7 @@ defmodule Mailstore.Imap.Format do
   end
 
   @doc "date from SEARCH, e.g. 1-Feb-1994."
+  @spec parse_date(binary) :: {:ok, Date.t()} | :error
   def parse_date(s) do
     with [_, d, mon, y] <- Regex.run(~r/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/, s),
          month when month != nil <- month_number(mon),
@@ -67,7 +78,12 @@ defmodule Mailstore.Imap.Format do
     end
   end
 
-  @doc "ENVELOPE from the header values stored at delivery."
+  @doc """
+  ENVELOPE (RFC 3501 7.4.2) from the header values stored at delivery: a map with
+  string keys `"date"`, `"subject"`, `"from"`, `"sender"`, `"reply_to"`, `"to"`, `"cc"`,
+  `"bcc"`, `"in_reply_to"`, `"message_id"`. Missing keys, or a nil map, give NIL fields.
+  """
+  @spec envelope(%{optional(String.t()) => String.t() | nil} | nil) :: iodata
   def envelope(env) when is_map(env) do
     from = Address.parse_list(env["from"])
     # Sender and Reply-To default to From, also when present but empty (RFC 3501 7.4.2).
@@ -105,6 +121,7 @@ defmodule Mailstore.Imap.Format do
   Types and parameters are sent as stored (lowercase types, parameters as written),
   the way Dovecot does.
   """
+  @spec body_structure(map, extensible? :: boolean) :: iodata
   def body_structure(node, extensible?)
 
   def body_structure(%{"c" => children} = node, ext?) do

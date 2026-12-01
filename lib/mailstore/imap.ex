@@ -25,9 +25,13 @@ defmodule Mailstore.Imap do
   use Supervisor
   require Logger
 
+  alias Mailstore.Directory.Cache
+
   @plain __MODULE__.Listener
   @proxy __MODULE__.ProxyListener
 
+  @doc "Starts the IMAP supervisor; the listeners follow once the directory has loaded."
+  @spec start_link(term) :: Supervisor.on_start()
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
 
   @impl true
@@ -53,7 +57,7 @@ defmodule Mailstore.Imap do
   end
 
   defp wait_for_directory do
-    unless Mailstore.Directory.Cache.loaded?() do
+    unless Cache.loaded?() do
       Process.sleep(100)
       wait_for_directory()
     end
@@ -84,11 +88,13 @@ defmodule Mailstore.Imap do
   end
 
   @doc "True once the listeners are open (the directory has loaded) and not drained."
+  @spec listening?() :: boolean
   def listening? do
     Map.has_key?(:ranch.info(), @plain) and :ranch.get_status(@plain) == :running
   end
 
   @doc "Waits until `listening?/0` (tests, scripts that start the app and connect)."
+  @spec await_listening(timeout_ms :: integer) :: :ok | {:error, :timeout}
   def await_listening(timeout \\ 10_000) do
     cond do
       listening?() ->
@@ -103,14 +109,21 @@ defmodule Mailstore.Imap do
     end
   end
 
-  @doc "Port of the direct listener (useful when configured with port 0)."
+  @doc """
+  Port of the direct listener (useful when configured with port 0). Raises when the
+  listener is not open yet.
+  """
+  @spec port() :: :inet.port_number() | :undefined
   def port, do: :ranch.get_port(@plain)
 
-  @doc "Port of the PROXY-protocol listener for HAProxy, or nil."
+  @doc "Port of the PROXY-protocol listener for HAProxy, or nil when it is not open."
+  @spec proxy_port() :: :inet.port_number() | :undefined | nil
   def proxy_port do
     if Map.has_key?(:ranch.info(), @proxy), do: :ranch.get_port(@proxy), else: nil
   end
 
+  @doc "Whether the application starts IMAP on this node (`enabled` in the config)."
+  @spec enabled?() :: boolean
   def enabled?, do: Application.get_env(:mailstore, :imap, []) |> Keyword.get(:enabled, false)
 
   @doc """
@@ -156,6 +169,7 @@ defmodule Mailstore.Imap do
   end
 
   @doc "Reopens the listeners closed by `drain/1`."
+  @spec resume() :: :ok
   def resume do
     for ref <- started_listeners(), do: :ok = :ranch.resume_listener(ref)
     :ok
@@ -195,6 +209,7 @@ defmodule Mailstore.Imap do
   defp started_listeners, do: Enum.filter([@plain, @proxy], &Map.has_key?(:ranch.info(), &1))
 
   @doc "Open client connections on all listeners (0 when not running)."
+  @spec connection_count() :: non_neg_integer
   def connection_count do
     info = :ranch.info()
 
@@ -207,6 +222,8 @@ defmodule Mailstore.Imap do
     end
   end
 
+  @doc "Processes of the open client connections on all listeners (`[]` when not running)."
+  @spec connection_pids() :: [pid]
   def connection_pids do
     info = :ranch.info()
 

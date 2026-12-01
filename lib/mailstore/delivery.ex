@@ -17,9 +17,24 @@ defmodule Mailstore.Delivery do
   The original and its copies are stored in one transaction, together with everything
   else in the batch and the keys of its sent forwards (`Mailstore.Mailbox.deliver/1`).
   """
+  alias Mailstore.Core.{MessageClass, NewMessage, Rules}
   alias Mailstore.{Directory, Mailbox, Outbound}
-  alias Mailstore.Core.{NewMessage, Rules}
 
+  @typedoc """
+  One message for one recipient: `rcpt` (envelope recipient) and `raw`, plus optional
+  `class` (default `:other`), `internal_date`, `key` and `sender` (see `deliver/3`).
+  """
+  @type entry :: %{
+          required(:rcpt) => String.t(),
+          required(:raw) => binary,
+          optional(:class) => MessageClass.t(),
+          optional(:internal_date) => DateTime.t() | nil,
+          optional(:key) => binary | nil,
+          optional(:sender) => String.t() | nil,
+          optional(atom) => term
+        }
+
+  @typedoc "What happened for one target mailbox or external address."
   @type result ::
           {:stored, account_id :: integer, folder :: String.t(), uid :: integer}
           | {:duplicate, account_id :: integer}
@@ -27,12 +42,35 @@ defmodule Mailstore.Delivery do
           | {:external, String.t()}
           | {:failed, integer, term}
 
+  @typedoc "A message to store in an account (`Mailstore.Mailbox.deliver/1` item)."
+  @type item :: %{
+          account_id: integer,
+          tenant_id: integer,
+          msg: NewMessage.t(),
+          key: binary | nil
+        }
+
+  @typedoc """
+  The result of `plan/1`. `external` holds the forwards to external targets
+  (`Outbound.forward/0`); `forward/1` marks the sent ones `sent: true`.
+  """
+  @type plan :: %{
+          account_id: integer,
+          items: [item],
+          external: [Outbound.forward() | %{required(:sent) => true, optional(atom) => term}],
+          discarded: boolean,
+          matched: [String.t()]
+        }
+
+  @typedoc "The outcome for one entry: a result per target, in order."
+  @type outcome :: {:ok, [result]} | {:error, :unknown_recipient}
+
   @doc """
   Deliver one message. Options: `:class`, `:internal_date`, `:key` (identifies the
   delivery: the same key to the same account is stored once, and forwarded once),
   `:sender` (the envelope sender, used for forwards).
   """
-  @spec deliver(binary, String.t(), keyword) :: {:ok, [result]} | {:error, :unknown_recipient}
+  @spec deliver(binary, String.t(), keyword) :: outcome
   def deliver(raw, rcpt, opts \\ []) do
     [result] = deliver_many([Map.new(opts) |> Map.merge(%{raw: raw, rcpt: rcpt})])
     result
@@ -43,6 +81,7 @@ defmodule Mailstore.Delivery do
   optional `class`, `internal_date`, `key`, `sender`. One result per entry, in order:
   `{:ok, [result]}` or `{:error, :unknown_recipient}`.
   """
+  @spec deliver_many([entry]) :: [outcome]
   def deliver_many(entries), do: entries |> Enum.map(&plan/1) |> forward() |> store()
 
   @doc """
@@ -52,6 +91,7 @@ defmodule Mailstore.Delivery do
   external targets (`Outbound.new/1`), whether the original was discarded, and the
   names of the rules that matched.
   """
+  @spec plan(entry) :: {:ok, plan} | {:error, :unknown_recipient}
   def plan(entry) do
     with {:ok, account} <- Directory.lookup_account(entry.rcpt) do
       class = Map.get(entry, :class, :other)
@@ -69,18 +109,7 @@ defmodule Mailstore.Delivery do
 
       kept = if outcome.keep, do: [{account.id, account.tenant_id, outcome.keep}], else: []
 
-      {copies, external} =
-        Enum.reduce(outcome.copies, {[], []}, fn
-          {{:account, id, tenant_id}, bytes}, {copies, ext} ->
-            {[{id, tenant_id, bytes} | copies], ext}
-
-          {{:address, address}, bytes}, {copies, ext} ->
-            # A redirect to one of our own mailboxes (e.g. the bounce mailbox) is stored.
-            case Directory.lookup_account(address) do
-              {:ok, target} -> {[{target.id, target.tenant_id, bytes} | copies], ext}
-              _ -> {copies, [{address, bytes} | ext]}
-            end
-        end)
+      {copies, external} = Enum.reduce(outcome.copies, {[], []}, &route_copy/2)
 
       targets = kept ++ Enum.reverse(copies)
       msgs = messages(targets, base, entry, outcome.class)
@@ -108,6 +137,8 @@ defmodule Mailstore.Delivery do
   `Outbound.Error` or a database error: nothing is stored then, and running it again
   is the retry. With outbound off, forwards are counted as dropped and left unmarked.
   """
+  @spec forward([{:ok, plan} | {:error, :unknown_recipient}]) ::
+          [{:ok, plan} | {:error, :unknown_recipient}]
   def forward(plans) do
     forwards = for {:ok, plan} <- plans, f <- plan.external, do: f
 
@@ -141,8 +172,11 @@ defmodule Mailstore.Delivery do
 
   @doc """
   Store planned deliveries: one group commit per shard for all of them, with the keys
-  of the forwards `forward/1` sent.
+  of the forwards `forward/1` sent. One outcome per plan, in order: the stored items'
+  results, then `{:discarded, account_id}` if the original was discarded, then
+  `{:external, address}` per forward. Database errors raise (see `Mailbox.deliver/1`).
   """
+  @spec store([{:ok, plan} | {:error, :unknown_recipient}]) :: [outcome]
   def store(plans) do
     plans =
       Enum.map(plans, fn
@@ -166,6 +200,18 @@ defmodule Mailstore.Delivery do
       end)
 
     outcomes
+  end
+
+  # Copies from the rules: accounts are stored, addresses forwarded, except that a
+  # redirect to one of our own mailboxes (e.g. the bounce mailbox) is stored.
+  defp route_copy({{:account, id, tenant_id}, bytes}, {copies, ext}),
+    do: {[{id, tenant_id, bytes} | copies], ext}
+
+  defp route_copy({{:address, address}, bytes}, {copies, ext}) do
+    case Directory.lookup_account(address) do
+      {:ok, target} -> {[{target.id, target.tenant_id, bytes} | copies], ext}
+      _ -> {copies, [{address, bytes} | ext]}
+    end
   end
 
   # Forwarding targets that fire for this class, as Rules expects them.

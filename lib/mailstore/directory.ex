@@ -11,13 +11,28 @@ defmodule Mailstore.Directory do
   `Directory.Queries` are internal.
   """
   import Ecto.Query, only: [from: 2]
-  alias Mailstore.{Mailbox, Repo}
-  alias Mailstore.Directory.{Cache, Password, Queries}
   alias Mailstore.Core.Rules
+  alias Mailstore.Directory.{Cache, Password, Queries}
   alias Mailstore.Directory.Schemas.{Account, DeliveryRule, Domain, Forwarding, Tenant}
+  alias Mailstore.{Mailbox, Repo, Shards}
+
+  @typedoc """
+  An account as reads return it: the cache's compact map once the cache has loaded,
+  the `Account` struct before. Both have `id`, `tenant_id`, `domain_id`, `address`,
+  `password_hash`, `status` and `kind`.
+  """
+  @type account :: Cache.account() | Account.t()
+
+  @typedoc "A forwarding rule as reads return it (cached map or struct, as `account`)."
+  @type forwarding :: Cache.forwarding() | Forwarding.t()
+
+  @typedoc "Attributes for the `create_*` functions: a map or a keyword list."
+  @type attrs :: map | keyword
 
   ## Tenants and domains
 
+  @doc "Create a tenant (`name`, optional `shard` and `id`)."
+  @spec create_tenant(attrs) :: {:ok, Tenant.t()} | {:error, Ecto.Changeset.t()}
   def create_tenant(attrs) do
     with {:ok, tenant} <- %Tenant{} |> Tenant.changeset(Map.new(attrs)) |> Repo.insert() do
       :ok = Cache.put_tenant(tenant)
@@ -25,14 +40,19 @@ defmodule Mailstore.Directory do
     end
   end
 
+  @doc "Tenant by id from the database; raises `Ecto.NoResultsError` if there is none."
+  @spec get_tenant!(integer) :: Tenant.t()
   def get_tenant!(id), do: Repo.get!(Tenant, id)
 
   @doc "The shard a tenant's mail lives on (`Mailstore.Shards`): from the cache, else the database."
+  @spec shard_of(integer) :: Shards.shard_id()
   def shard_of(tenant_id) do
     (Cache.loaded?() && Cache.tenant_shard(tenant_id)) ||
       Repo.one!(from(t in Tenant, where: t.id == ^tenant_id, select: t.shard))
   end
 
+  @doc "Create a domain owned by `tenant`."
+  @spec create_domain(Tenant.t(), String.t()) :: {:ok, Domain.t()} | {:error, Ecto.Changeset.t()}
   def create_domain(%Tenant{id: tenant_id}, name) do
     %Domain{} |> Domain.changeset(%{tenant_id: tenant_id, name: name}) |> Repo.insert()
   end
@@ -43,10 +63,13 @@ defmodule Mailstore.Directory do
   all customers on one domain. Deleting a tenant removes its accounts there, not the
   domain.
   """
+  @spec create_shared_domain(String.t()) :: {:ok, Domain.t()} | {:error, Ecto.Changeset.t()}
   def create_shared_domain(name) do
     %Domain{} |> Domain.changeset(%{tenant_id: nil, name: name}) |> Repo.insert()
   end
 
+  @doc "Domain by name (any case) from the database, or nil."
+  @spec get_domain_by_name(String.t()) :: Domain.t() | nil
   def get_domain_by_name(name), do: Repo.get_by(Domain, name: String.downcase(name))
 
   ## Accounts
@@ -62,6 +85,9 @@ defmodule Mailstore.Directory do
   without one it is `{:error, :tenant_required}`. A tenant other than the owner of an
   owned domain is `{:error, :tenant_mismatch}`.
   """
+  @spec create_account(Domain.t(), String.t(), attrs) ::
+          {:ok, Account.t()}
+          | {:error, Ecto.Changeset.t() | :tenant_required | :tenant_mismatch}
   def create_account(%Domain{} = domain, local_part, attrs \\ %{}) do
     {password, attrs} = attrs |> Map.new() |> Map.pop(:password)
     {tenant, attrs} = Map.pop(attrs, :tenant)
@@ -99,15 +125,21 @@ defmodule Mailstore.Directory do
     end
   end
 
-  @doc "Account by id: a map with id, tenant_id, domain_id, address, status, kind."
+  @doc "Account by id, any status (`t:account/0`), or nil."
+  @spec get_account(integer) :: account | nil
   def get_account(id) do
     if Cache.loaded?(), do: Cache.account(id), else: Repo.get(Account, id)
   end
 
   @doc "Hash a password the way accounts store it; `iterations` overrides the configured cost."
+  @spec hash_password(String.t(), pos_integer | nil) :: String.t()
   defdelegate hash_password(password, iterations \\ nil), to: Password, as: :hash
 
-  @doc "IMAP LOGIN: {:ok, account} or {:error, :invalid_credentials} (no hint which part was wrong)."
+  @doc """
+  IMAP LOGIN: `{:ok, account}` or `{:error, :invalid_credentials}` (no hint which part
+  was wrong; an inactive account is invalid too).
+  """
+  @spec authenticate(String.t(), String.t()) :: {:ok, account} | {:error, :invalid_credentials}
   def authenticate(address, password) do
     with {:ok, account} <- lookup_account(address),
          true <- verify(account, password) do
@@ -132,6 +164,8 @@ defmodule Mailstore.Directory do
     end
   end
 
+  @doc "Recipient lookup: the active account with this address (any case)."
+  @spec lookup_account(String.t()) :: {:ok, account} | {:error, :unknown_recipient}
   def lookup_account(address) do
     account =
       if Cache.loaded?(),
@@ -146,7 +180,12 @@ defmodule Mailstore.Directory do
 
   ## Routing rules
 
-  @doc "Forward or copy mail from `source` to another account or an external address."
+  @doc """
+  Forward or copy mail from `source` to another account or an external address.
+  `attrs`: `mode` (`"copy"`, the default, or `"redirect"`), `only_classes`, `enabled`.
+  """
+  @spec create_forwarding(Account.t(), Account.t() | String.t(), attrs) ::
+          {:ok, Forwarding.t()} | {:error, Ecto.Changeset.t()}
   def create_forwarding(%Account{} = source, target, attrs \\ %{}) do
     target_attrs =
       case target do
@@ -167,6 +206,7 @@ defmodule Mailstore.Directory do
   end
 
   @doc "Enabled rules of an account; with `class`, only those that fire for that message class."
+  @spec forwardings_for(integer, Rules.class() | nil) :: [forwarding]
   def forwardings_for(account_id, class \\ nil) do
     rules =
       if Cache.loaded?(),
@@ -179,26 +219,33 @@ defmodule Mailstore.Directory do
 
   ## Delivery rules (what the Sieve scripts did, as data: Mailstore.Core.Rules)
 
-  @doc "Compiled rules that apply to a mailbox: global, its tenant's and its own."
+  @doc """
+  Compiled rules that apply to a mailbox: global, its tenant's and its own, enabled and
+  valid ones only, in no particular order (`Rules.evaluate/3` sorts them).
+  """
+  @spec rules_for(%{:id => integer, :tenant_id => integer, optional(atom) => term}) ::
+          [Rules.t()]
   def rules_for(%{id: account_id, tenant_id: tenant_id}) do
-    if Cache.loaded?() do
-      Cache.rules(tenant_id, account_id)
-    else
-      import Ecto.Query
+    if Cache.loaded?(),
+      do: Cache.rules(tenant_id, account_id),
+      else: rules_from_db(tenant_id, account_id)
+  end
 
-      from(r in DeliveryRule,
-        where:
-          r.enabled and
-            (r.scope == "global" or (r.scope == "tenant" and r.tenant_id == ^tenant_id) or
-               (r.scope == "account" and r.account_id == ^account_id))
-      )
-      |> Repo.all()
-      |> Enum.flat_map(fn r ->
-        case Rules.compile(DeliveryRule.to_map(r)) do
-          {:ok, rule} -> [rule]
-          {:error, _} -> []
-        end
-      end)
+  defp rules_from_db(tenant_id, account_id) do
+    from(r in DeliveryRule,
+      where:
+        r.enabled and
+          (r.scope == "global" or (r.scope == "tenant" and r.tenant_id == ^tenant_id) or
+             (r.scope == "account" and r.account_id == ^account_id))
+    )
+    |> Repo.all()
+    |> Enum.flat_map(&compiled/1)
+  end
+
+  defp compiled(rule) do
+    case Rules.compile(DeliveryRule.to_map(rule)) do
+      {:ok, rule} -> [rule]
+      {:error, _} -> []
     end
   end
 
@@ -207,6 +254,7 @@ defmodule Mailstore.Directory do
   `account_id`, `stage`, `position`, `name`, `spec` (`%{"test" => ..., "actions" => [...]}`).
   An invalid spec is rejected with the compiler's reason.
   """
+  @spec create_rule(attrs) :: {:ok, DeliveryRule.t()} | {:error, Ecto.Changeset.t()}
   def create_rule(attrs) do
     with {:ok, rule} <- %DeliveryRule{} |> DeliveryRule.changeset(Map.new(attrs)) |> Repo.insert() do
       :ok = Cache.put_rule(rule)
@@ -214,6 +262,9 @@ defmodule Mailstore.Directory do
     end
   end
 
+  @doc "Change a rule (same `attrs` as `create_rule/1`); the cache follows."
+  @spec update_rule(DeliveryRule.t(), attrs) ::
+          {:ok, DeliveryRule.t()} | {:error, Ecto.Changeset.t()}
   def update_rule(%DeliveryRule{} = rule, attrs) do
     with {:ok, rule} <- rule |> DeliveryRule.changeset(Map.new(attrs)) |> Repo.update() do
       :ok = Cache.put_rule(rule)
@@ -221,6 +272,8 @@ defmodule Mailstore.Directory do
     end
   end
 
+  @doc "Delete a rule; the cache follows."
+  @spec delete_rule(DeliveryRule.t()) :: {:ok, DeliveryRule.t()} | {:error, Ecto.Changeset.t()}
   def delete_rule(%DeliveryRule{} = rule) do
     with {:ok, rule} <- Repo.delete(rule) do
       :ok = Cache.delete_rule(rule)
@@ -232,28 +285,14 @@ defmodule Mailstore.Directory do
   Replace all global rules with `rules` (maps with `name`, `stage`, `position`, `test`,
   `actions`, as in `priv/delivery_rules/*.json`) in one transaction. Either every rule
   is valid and the set is swapped, or nothing changes: `{:error, name, reason}`.
+  Returns `{:ok, count}`.
   """
+  @spec import_global_rules([map]) :: {:ok, non_neg_integer} | {:error, term, String.t()}
   def import_global_rules(rules) when is_list(rules) do
     result =
       Repo.transaction(fn ->
-        import Ecto.Query
         Repo.delete_all(from(r in DeliveryRule, where: r.scope == "global"))
-
-        for r <- rules do
-          attrs = %{
-            scope: "global",
-            stage: r["stage"],
-            position: r["position"],
-            name: r["name"],
-            spec: Map.take(r, ["test", "actions"]),
-            enabled: Map.get(r, "enabled", true)
-          }
-
-          case %DeliveryRule{} |> DeliveryRule.changeset(attrs) |> Repo.insert() do
-            {:ok, rule} -> rule
-            {:error, cs} -> Repo.rollback({r["name"], inspect(cs.errors)})
-          end
-        end
+        for r <- rules, do: insert_global_rule!(r)
       end)
 
     case result do
@@ -263,6 +302,23 @@ defmodule Mailstore.Directory do
 
       {:error, {name, reason}} ->
         {:error, name, reason}
+    end
+  end
+
+  # Inside the import's transaction: an invalid rule rolls the whole import back.
+  defp insert_global_rule!(r) do
+    attrs = %{
+      scope: "global",
+      stage: r["stage"],
+      position: r["position"],
+      name: r["name"],
+      spec: Map.take(r, ["test", "actions"]),
+      enabled: Map.get(r, "enabled", true)
+    }
+
+    case %DeliveryRule{} |> DeliveryRule.changeset(attrs) |> Repo.insert() do
+      {:ok, rule} -> rule
+      {:error, cs} -> Repo.rollback({r["name"], inspect(cs.errors)})
     end
   end
 end

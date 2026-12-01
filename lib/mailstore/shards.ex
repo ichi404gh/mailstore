@@ -25,38 +25,54 @@ defmodule Mailstore.Shards do
   import Bitwise
   require Logger
 
+  alias Ecto.Adapters.Postgres
   alias Mailstore.{Directory, Repo}
-  alias Mailstore.Mailbox.Partitions
-  alias Mailstore.Shards.Registry
+  alias Mailstore.Mailbox.{Partitions, Placement}
+  alias Mailstore.Shards.{Move, Registry}
+
+  @typedoc "A shard's id in the directory (`shards.id`, from 1)."
+  @type shard_id :: pos_integer
 
   defmodule TenantMoved do
     @moduledoc "A write hit a folder fenced off by a tenant move: look the shard up again and retry."
     defexception [:message]
+
+    @type t :: %__MODULE__{__exception__: true, message: String.t() | nil}
   end
 
   @doc "Repo of the shard a tenant lives on."
+  @spec repo(integer) :: module
   def repo(tenant_id), do: repo_for(Directory.shard_of(tenant_id))
 
-  @doc "Repo of a shard."
+  @doc "Repo of a shard; raises if the directory does not list it."
+  @spec repo_for(shard_id) :: module
   def repo_for(shard_id) do
     # A shard registered on another node in the last seconds: look once more.
-    Registry.repo(shard_id) || (Registry.reload() == :ok && Registry.repo(shard_id)) ||
-      raise "unknown shard #{shard_id}"
+    Registry.repo(shard_id) || reloaded_repo(shard_id) || raise "unknown shard #{shard_id}"
+  end
+
+  defp reloaded_repo(shard_id) do
+    :ok = Registry.reload()
+    Registry.repo(shard_id)
   end
 
   @doc "Repos of all shards (partition upkeep, retention, migrations)."
+  @spec all() :: [module]
   def all, do: Registry.repos()
 
   @doc "Pick up shards and tenant placements changed in the directory, on every node."
+  @spec refresh() :: :ok
   def refresh do
-    for n <- Mailstore.Mailbox.Placement.members(),
+    for n <- Placement.members(),
         n != node(),
         do: :erpc.cast(n, __MODULE__, :refresh_local, [])
 
     refresh_local()
   end
 
+  # Called on every node by `refresh/0` (erpc).
   @doc false
+  @spec refresh_local() :: :ok
   def refresh_local do
     :ok = Registry.reload()
     # Not running under `mix mailstore.migrate`, which starts the repos only.
@@ -74,10 +90,13 @@ defmodule Mailstore.Shards do
   Postgres server, like `mix ecto.create`) and `migrate: true` migrates it.
 
   The shard gets its folder id range (`n <<< 40`). Returns `{:ok, shard_id}`.
+  Registering a known name again updates its url. Options also: `pool_size` (10).
   """
+  @spec register(String.t(), String.t(), keyword) ::
+          {:ok, shard_id} | {:error, {:pending_migrations, [integer]}}
   def register(name, url, opts \\ []) do
     if Keyword.get(opts, :create, false) do
-      case Ecto.Adapters.Postgres.storage_up(Ecto.Repo.Supervisor.parse_url(url)) do
+      case Postgres.storage_up(Ecto.Repo.Supervisor.parse_url(url)) do
         :ok -> :ok
         {:error, :already_up} -> :ok
         {:error, reason} -> raise "cannot create #{name}: #{inspect(reason)}"
@@ -97,18 +116,18 @@ defmodule Mailstore.Shards do
 
     :ok = Registry.reload()
     repo = repo_for(id)
-    if Keyword.get(opts, :migrate, false), do: migrate(repo)
+    _applied = if Keyword.get(opts, :migrate, false), do: migrate(repo)
 
     case pending_migrations(repo) do
       [] ->
-        id_ranges(repo, id)
+        :ok = id_ranges(repo, id)
 
         Partitions.ensure(repo)
         refresh()
         {:ok, id}
 
       pending ->
-        Repo.query!("DELETE FROM shards WHERE id = $1", [id])
+        _ = Repo.query!("DELETE FROM shards WHERE id = $1", [id])
         :ok = Registry.reload()
         {:error, {:pending_migrations, pending}}
     end
@@ -119,6 +138,7 @@ defmodule Mailstore.Shards do
   not list yet (`[%{name, url}]`, plus `create: true` to create the database: for
   development and tests). Migrates them. Returns the ids registered.
   """
+  @spec bootstrap() :: [shard_id]
   def bootstrap do
     known = MapSet.new(List.flatten(Repo.query!("SELECT name FROM shards").rows))
 
@@ -139,10 +159,11 @@ defmodule Mailstore.Shards do
   Bring every registered shard to the current shard schema (what
   `mix mailstore.migrate` runs at deploy). Returns `[{repo, versions_applied}]`.
   """
+  @spec migrate_all() :: [{module, [integer]}]
   def migrate_all do
     for {id, repo} <- Registry.entries() do
       applied = migrate(repo)
-      id_ranges(repo, id)
+      :ok = id_ranges(repo, id)
       {repo, applied}
     end
   end
@@ -150,15 +171,16 @@ defmodule Mailstore.Shards do
   # Ids that travel with a moving tenant come from the shard's own range (`id <<< 40`):
   # folders (so UIDs and MODSEQs move unchanged) and cold packs.
   defp id_ranges(repo, id) do
-    for seq <- ~w(folders_id_seq cold_packs_id_seq) do
+    Enum.each(~w(folders_id_seq cold_packs_id_seq), fn seq ->
       repo.query!(
         "SELECT setval('#{seq}', GREATEST((SELECT last_value FROM #{seq}), $1))",
         [id <<< 40]
       )
-    end
+    end)
   end
 
   @doc "Migration versions not yet applied on a shard's database."
+  @spec pending_migrations(module) :: [integer]
   def pending_migrations(repo) do
     for {:down, version, _name} <- Ecto.Migrator.migrations(repo, migrations_path()), do: version
   end
@@ -167,13 +189,25 @@ defmodule Mailstore.Shards do
 
   defp migrations_path, do: Application.app_dir(:mailstore, "priv/shard/migrations")
 
-  @doc "Move a tenant to another shard without downtime (`Mailstore.Shards.Move`)."
-  defdelegate move_tenant(tenant_id, target_shard_id), to: Mailstore.Shards.Move, as: :run
+  @doc """
+  Move a tenant to another shard without downtime (`Mailstore.Shards.Move.run/2`):
+  `{:ok, stats}`, or `{:error, :already_there}`.
+  """
+  @spec move_tenant(integer, shard_id) :: {:ok, Move.stats()} | {:error, :already_there}
+  defdelegate move_tenant(tenant_id, target_shard_id), to: Move, as: :run
 
-  @doc "Remove a moved tenant's rows from the shard it left."
-  defdelegate cleanup_moved(tenant_id, shard_id), to: Mailstore.Shards.Move, as: :cleanup
+  @doc """
+  Remove a moved tenant's rows from the shard it left (`Mailstore.Shards.Move.cleanup/2`):
+  `{:ok, %{folders: n}}`, or `{:error, :tenant_still_there}`.
+  """
+  @spec cleanup_moved(integer, shard_id) ::
+          {:ok, %{folders: non_neg_integer}} | {:error, :tenant_still_there}
+  defdelegate cleanup_moved(tenant_id, shard_id), to: Move, as: :cleanup
 
+  # Used by `Mailstore.Shards.Registry` to start a shard's repo.
   @doc false
+  @spec repo_config(%{:url => String.t(), :pool_size => pos_integer, optional(atom) => term}) ::
+          keyword
   def repo_config(%{url: url, pool_size: pool_size}),
     do: [
       url: url,
@@ -189,21 +223,27 @@ defmodule Mailstore.Shards do
 end
 
 defmodule Mailstore.Shards.Registry do
-  @moduledoc false
-  # Starts a repo per shard listed in the directory and maps shard id -> repo module.
+  @moduledoc """
+  Starts a repo per shard listed in the directory and maps shard id -> repo module (in
+  ETS, read by any process). Internal to `Mailstore.Shards`.
+  """
   use GenServer
   require Logger
 
   import Ecto.Query
-  alias Mailstore.Repo
+  alias Mailstore.{Repo, Shards}
 
   @table :mailstore_shards
   @supervisor Mailstore.Shards.RepoSupervisor
   # Registration tells the cluster at once; this catches a node that missed it.
   @reload_every 30_000
 
+  @doc "Starts the registry; it has started every shard's repo when this returns."
+  @spec start_link(term) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
+  @doc "Repo module of a shard, or nil if not (yet) known on this node."
+  @spec repo(Shards.shard_id()) :: module | nil
   def repo(shard_id) do
     case :ets.lookup(@table, shard_id) do
       [{_, repo}] -> repo
@@ -211,16 +251,22 @@ defmodule Mailstore.Shards.Registry do
     end
   end
 
+  @doc "Repo modules of all known shards."
+  @spec repos() :: [module]
   def repos, do: :ets.select(@table, [{{:_, :"$1"}, [], [:"$1"]}])
 
+  @doc "`{shard_id, repo}` of all known shards, by id."
+  @spec entries() :: [{Shards.shard_id(), module}]
   def entries, do: :ets.tab2list(@table) |> Enum.sort()
 
+  @doc "Read the shard list from the directory now and start or stop repos to match."
+  @spec reload() :: :ok
   def reload, do: GenServer.call(__MODULE__, :reload, 60_000)
 
   # Loaded before init returns: the application is up only once every shard has a repo.
   @impl true
   def init(nil) do
-    :ets.new(@table, [:named_table, :public, read_concurrency: true])
+    @table = :ets.new(@table, [:named_table, :public, read_concurrency: true])
     Process.send_after(self(), :reload, @reload_every)
     {:ok, load(%{})}
   end
@@ -260,9 +306,7 @@ defmodule Mailstore.Shards.Registry do
         if MapSet.member?(listed, id) do
           st
         else
-          if pid = Process.whereis(module(id)),
-            do: DynamicSupervisor.terminate_child(@supervisor, pid)
-
+          :ok = stop_repo(module(id))
           :ets.delete(@table, id)
           Map.delete(st, id)
         end
@@ -274,10 +318,10 @@ defmodule Mailstore.Shards.Registry do
           st
         else
           repo = module(id)
-          if pid = Process.whereis(repo), do: DynamicSupervisor.terminate_child(@supervisor, pid)
+          :ok = stop_repo(repo)
 
           {:ok, _} =
-            DynamicSupervisor.start_child(@supervisor, {repo, Mailstore.Shards.repo_config(row)})
+            DynamicSupervisor.start_child(@supervisor, {repo, Shards.repo_config(row)})
 
           :ets.insert(@table, {id, repo})
           Map.put(st, id, url)
@@ -285,15 +329,30 @@ defmodule Mailstore.Shards.Registry do
     end)
   end
 
+  defp stop_repo(repo) do
+    case Process.whereis(repo) do
+      nil ->
+        :ok
+
+      # {:error, :not_found} if it stopped meanwhile: stopped either way.
+      pid ->
+        _ = DynamicSupervisor.terminate_child(@supervisor, pid)
+        :ok
+    end
+  end
+
   defp module(id) do
     repo = Module.concat(Mailstore.ShardRepo, "S#{id}")
 
     unless Code.ensure_loaded?(repo) do
-      Module.create(
-        repo,
-        quote(do: use(Ecto.Repo, otp_app: :mailstore, adapter: Ecto.Adapters.Postgres)),
-        Macro.Env.location(__ENV__)
-      )
+      {:module, ^repo, _beam, _} =
+        Module.create(
+          repo,
+          quote(do: use(Ecto.Repo, otp_app: :mailstore, adapter: Ecto.Adapters.Postgres)),
+          Macro.Env.location(__ENV__)
+        )
+
+      :ok
     end
 
     repo

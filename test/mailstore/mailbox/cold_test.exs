@@ -6,6 +6,7 @@ defmodule Mailstore.Mailbox.ColdTest do
   """
   use Mailstore.DataCase, async: false
   alias Mailstore.{ColdStore, Mailbox, Shards}
+  alias Mailstore.Core.NewMessage
   alias Mailstore.Imap.Session
   alias Mailstore.Mailbox.{Cold, Partitions}
 
@@ -36,7 +37,7 @@ defmodule Mailstore.Mailbox.ColdTest do
   end
 
   defp append(a, raw, class, days_ago) do
-    msg = Mailstore.Core.NewMessage.from_raw(raw, class: class)
+    msg = NewMessage.from_raw(raw, class: class)
     {:ok, [uid]} = Mailbox.append(a.id, "INBOX", [msg], stored_at: at(days_ago))
     uid
   end
@@ -144,7 +145,7 @@ defmodule Mailstore.Mailbox.ColdTest do
              ]
 
     # The old week expires: locations and packs go; the copies stay readable.
-    assert length(File.ls!(@root)) > 0
+    assert File.ls!(@root) != []
     %{weeks: [_ | _]} = Partitions.expire(repo, 0, Date.add(Date.utc_today(), -20))
     assert repo.query!("SELECT count(*) FROM cold_packs").rows == [[0]]
     assert repo.query!("SELECT count(*) FROM cold_bodies").rows == [[0]]

@@ -6,8 +6,9 @@ defmodule Mailstore.ShardsTest do
   """
   use Mailstore.DataCase, async: false
   import Bitwise
-  alias Mailstore.{Delivery, Directory, Mailbox, Shards}
+  alias Ecto.Adapters.Postgres
   alias Mailstore.Core.NewMessage
+  alias Mailstore.{Delivery, Directory, Mailbox, Shards}
 
   @moduletag timeout: 120_000
 
@@ -55,7 +56,7 @@ defmodule Mailstore.ShardsTest do
       Application.get_env(:mailstore, Mailstore.Repo)[:url]
       |> String.replace(~r{/[^/]+$}, "/mailstore_test_shard3")
 
-    Ecto.Adapters.Postgres.storage_down(Ecto.Repo.Supervisor.parse_url(url))
+    Postgres.storage_down(Ecto.Repo.Supervisor.parse_url(url))
 
     assert {:error, {:pending_migrations, [_ | _]}} =
              Shards.register("test-shard-3", url, create: true)
