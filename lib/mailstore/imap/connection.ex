@@ -33,6 +33,8 @@ defmodule Mailstore.Imap.Connection do
   end
 
   @doc false
+  # proc_lib entry point: handshake, greeting, then the gen_server loop; never returns.
+  @spec connect(:ranch.ref(), module, keyword) :: no_return
   def connect(ref, transport, opts) do
     client =
       if Keyword.get(opts, :proxy_protocol, false), do: proxy_client(ref, transport), else: nil
@@ -188,16 +190,16 @@ defmodule Mailstore.Imap.Connection do
   end
 
   defp arm_autologout(st) do
-    if st.autologout, do: Process.cancel_timer(st.autologout)
+    if st.autologout, do: :ok = Process.cancel_timer(st.autologout, info: false)
     %{st | autologout: Process.send_after(self(), :autologout, @autologout)}
   end
 
   # Monitor the account actor of the selected folder, so its death triggers a resync.
-  defp track_actor(%{session: %{actor: actor}, actor: actor} = st), do: st
+  defp track_actor(st) when st.actor == st.session.actor, do: st
 
   defp track_actor(st) do
     if st.actor_ref, do: Process.demonitor(st.actor_ref, [:flush])
-    actor = st.session.actor
+    actor = Session.actor(st.session)
     %{st | actor: actor, actor_ref: actor && Process.monitor(actor)}
   end
 

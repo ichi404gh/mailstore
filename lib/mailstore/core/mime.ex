@@ -24,15 +24,40 @@ defmodule Mailstore.Core.Mime do
 
   Absent keys mean NIL. Header values are made valid UTF-8 (jsonb rejects anything
   else); parameters keep their names' case and values as written, except that RFC 2231
-  continuations are joined and charset-encoded values decoded to UTF-8, like Dovecot. The parser never fails: malformed
-  input degrades to text/plain or to fewer parts.
+  continuations are joined and charset-encoded values decoded to UTF-8, like Dovecot.
+  The parser never fails: malformed input degrades to text/plain or to fewer parts.
   """
   alias Mailstore.Core.Headers
+  alias Mailstore.Core.Mime.Params
 
   @max_depth 32
   @max_parts 1000
 
-  @doc "MIME tree of a raw message."
+  @typedoc "`[offset, length]` of a byte region of the raw message."
+  @type region :: [non_neg_integer]
+
+  @typedoc """
+  A node of the MIME tree: one entity, keyed as in the table above. String keys and
+  JSON values, so the map read back from jsonb is the same. Always present: `"t"`,
+  `"s"`, `"p"` (`[Mailstore.Core.Mime.Params.param()]`), `"e"`, `"h"` and `"b"`
+  (`t:region/0`); `"c"` holds child entities, `"m"` an entity, `"env"` a
+  `t:Mailstore.Core.Headers.envelope/0`.
+  """
+  @type entity :: %{optional(String.t()) => term}
+
+  @doc ~S"""
+  MIME tree of a raw message: the root entity. Never fails. The work is capped at 32
+  levels and 1000 parts: a multipart nested deeper is shown as text/plain, parts past
+  the limit stay inside the last one.
+
+      iex> raw = "Subject: x\r\n\r\nhello"
+      iex> tree = Mailstore.Core.Mime.parse(raw)
+      iex> {tree["t"], tree["s"], tree["h"], tree["b"]}
+      {"text", "plain", [0, 14], [14, 5]}
+      iex> Mailstore.Core.Mime.slice(raw, tree["b"])
+      "hello"
+  """
+  @spec parse(binary) :: entity
   def parse(raw) when is_binary(raw) do
     {node, _count} = entity(raw, 0, byte_size(raw), {"text", "plain"}, 0, 0)
     node
@@ -42,6 +67,8 @@ defmodule Mailstore.Core.Mime do
 
   # Parses the entity at raw[start, len). `count` is the number of parts seen so far,
   # threaded through to cap the work a hostile message can cause.
+  # One `cond` choosing how to treat the body reads better than predicates spread out.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp entity(raw, start, len, default_type, depth, count) do
     hlen = header_length(raw, start, len)
     headers = Headers.parse(binary_part(raw, start, hlen))
@@ -252,7 +279,7 @@ defmodule Mailstore.Core.Mime do
   defp content_type(nil, {t, s}), do: {t, s, default_params(t)}
 
   defp content_type(value, {dt, ds} = default) do
-    {main, params} = split_params(value)
+    {main, params} = Params.split(value)
 
     case String.split(main, "/", parts: 2) do
       [t, s] when t != "" and s != "" ->
@@ -260,7 +287,7 @@ defmodule Mailstore.Core.Mime do
         s = s |> String.trim() |> String.downcase()
 
         params =
-          if t == "text" and param(params, "charset") == nil,
+          if t == "text" and Params.get(params, "charset") == nil,
             do: params ++ [["charset", "us-ascii"]],
             else: params
 
@@ -290,7 +317,7 @@ defmodule Mailstore.Core.Mime do
   defp disposition(nil), do: nil
 
   defp disposition(value) do
-    {main, params} = split_params(value)
+    {main, params} = Params.split(value)
 
     case main |> String.trim() |> String.downcase() do
       "" -> nil
@@ -307,135 +334,12 @@ defmodule Mailstore.Core.Mime do
     end
   end
 
-  @doc false
-  # Parameter names keep the case they were written in (as Dovecot shows them), so
-  # lookups ignore case.
-  def param(params, name) do
-    Enum.find_value(params, fn [k, v] -> if String.downcase(k) == name, do: v end)
-  end
-
-  # "type/sub; a=1; b=\"x;y\"" -> {"type/sub", [["a", "1"], ["b", "x;y"]]}
-  defp split_params(value) do
-    [main | rest] = split_unquoted(value, ?;)
-
-    params =
-      rest
-      |> Enum.flat_map(fn p ->
-        case :binary.split(p, "=") do
-          [k, v] ->
-            k = String.trim(k)
-            if k == "", do: [], else: [[k, unquote_value(String.trim(v))]]
-
-          _ ->
-            []
-        end
-      end)
-      |> rfc2231()
-
-    {String.trim(main), params}
-  end
-
-  defp split_unquoted(s, sep), do: split_unquoted(s, sep, false, [], [])
-
-  defp split_unquoted(<<>>, _sep, _q, cur, acc),
-    do: Enum.reverse([cur |> Enum.reverse() |> IO.iodata_to_binary() | acc])
-
-  defp split_unquoted(<<?\\, c, rest::binary>>, sep, true, cur, acc),
-    do: split_unquoted(rest, sep, true, [c, ?\\ | cur], acc)
-
-  defp split_unquoted(<<?", rest::binary>>, sep, q, cur, acc),
-    do: split_unquoted(rest, sep, not q, [?" | cur], acc)
-
-  defp split_unquoted(<<c, rest::binary>>, sep, false, cur, acc) when c == sep,
-    do:
-      split_unquoted(rest, sep, false, [], [cur |> Enum.reverse() |> IO.iodata_to_binary() | acc])
-
-  defp split_unquoted(<<c, rest::binary>>, sep, q, cur, acc),
-    do: split_unquoted(rest, sep, q, [c | cur], acc)
-
-  defp unquote_value(<<?", rest::binary>>) do
-    rest
-    |> String.replace_suffix(~s("), "")
-    |> String.replace(~r/\\(.)/s, "\\1")
-  end
-
-  defp unquote_value(v), do: v
-
-  # RFC 2231, decoded as Dovecot does: continuations (`name*0`, `name*1*`) are joined,
-  # charset-encoded values (`name*=utf-8''%D1%84...`) become plain UTF-8 under `name`.
-  # A charset we cannot convert keeps the encoded form under `name*`.
-  defp rfc2231(params) do
-    {order, groups} =
-      Enum.reduce(params, {[], %{}}, fn [k, v], {order, groups} ->
-        case Regex.run(~r/^(.+?)\*(\d+)?(\*)?$/, k) do
-          nil ->
-            {[{:plain, k, v} | order], groups}
-
-          [_, name | rest] ->
-            {n, ext?} =
-              case rest do
-                [] -> {0, true}
-                ["", "*"] -> {0, true}
-                [n] -> {String.to_integer(n), false}
-                [n, star] -> {String.to_integer(n), star == "*"}
-              end
-
-            key = String.downcase(name)
-            order = if Map.has_key?(groups, key), do: order, else: [{:group, key} | order]
-            {order, Map.update(groups, key, [{n, ext?, v, name}], &[{n, ext?, v, name} | &1])}
-        end
-      end)
-
-    order
-    |> Enum.reverse()
-    |> Enum.map(fn
-      {:plain, k, v} -> [k, v]
-      {:group, key} -> decode_segments(Enum.sort_by(groups[key], &elem(&1, 0)))
-    end)
-  end
-
-  defp decode_segments([{_, first_ext?, _, name} | _] = segs) do
-    {charset, parts} =
-      segs
-      |> Enum.with_index()
-      |> Enum.map_reduce(nil, fn
-        {{_, true, v, _}, 0}, _ ->
-          case String.split(v, "'", parts: 3) do
-            [charset, _lang, text] -> {percent_decode(text), String.downcase(charset)}
-            _ -> {percent_decode(v), nil}
-          end
-
-        {{_, true, v, _}, _}, cs ->
-          {percent_decode(v), cs}
-
-        {{_, false, v, _}, _}, cs ->
-          {v, cs}
-      end)
-      |> then(fn {parts, cs} -> {cs, parts} end)
-
-    raw = Enum.join(parts)
-
-    case to_utf8(charset, raw, first_ext?) do
-      {:ok, text} -> [name, text]
-      :error -> [name <> "*", Enum.map_join(segs, &elem(&1, 2))]
-    end
-  end
-
-  defp to_utf8(_charset, raw, false), do: if(String.valid?(raw), do: {:ok, raw}, else: :error)
-
-  defp to_utf8(charset, raw, true) when charset in [nil, "", "utf-8", "utf8", "us-ascii"],
-    do: if(String.valid?(raw), do: {:ok, raw}, else: :error)
-
-  defp to_utf8(charset, raw, true) when charset in ["iso-8859-1", "latin1"],
-    do: {:ok, :unicode.characters_to_binary(raw, :latin1)}
-
-  defp to_utf8(_charset, _raw, true), do: :error
-
-  defp percent_decode(text) do
-    URI.decode(text)
-  rescue
-    ArgumentError -> text
-  end
+  @doc """
+  Value of the parameter `name` (lowercase) in a node's `"p"` list, or nil.
+  Parameter names keep the case they were written in, so the lookup ignores case.
+  """
+  @spec param([Params.param()], String.t()) :: String.t() | nil
+  defdelegate param(params, name), to: Params, as: :get
 
   defp put(map, _key, nil), do: map
   defp put(map, key, value), do: Map.put(map, key, value)
@@ -448,6 +352,7 @@ defmodule Mailstore.Core.Mime do
   Every message has a part 1: for a non-multipart entity it is the entity itself.
   Below a message/rfc822 part, numbering continues inside the encapsulated message.
   """
+  @spec part(entity, [pos_integer]) :: entity | nil
   def part(node, []), do: node
 
   def part(node, [n | rest]) do
@@ -465,7 +370,8 @@ defmodule Mailstore.Core.Mime do
     end
   end
 
-  @doc "Bytes of an [offset, length] region."
+  @doc "Bytes of an `[offset, length]` region, cut at the end of `raw` (empty past it)."
+  @spec slice(binary, region) :: binary
   def slice(raw, [offset, len]) do
     if offset >= byte_size(raw),
       do: "",
@@ -475,7 +381,9 @@ defmodule Mailstore.Core.Mime do
   @doc """
   The tree of the same message with `delta` bytes of header lines put in front (what
   delivery rules do when they add a header): offsets move, the root header grows.
+  `tree` must be a root (header at offset 0), as `parse/1` returns it.
   """
+  @spec shift(entity, non_neg_integer) :: entity
   def shift(tree, 0), do: tree
 
   def shift(%{"h" => [0, hlen]} = root, delta),
@@ -485,9 +393,10 @@ defmodule Mailstore.Core.Mime do
     node
     |> Map.update!("h", fn [o, l] -> [o + delta, l] end)
     |> Map.update!("b", fn [o, l] -> [o + delta, l] end)
-    |> then(fn n ->
-      if n["c"], do: Map.update!(n, "c", &Enum.map(&1, fn c -> shift_node(c, delta) end)), else: n
-    end)
-    |> then(fn n -> if n["m"], do: Map.update!(n, "m", &shift_node(&1, delta)), else: n end)
+    |> update_present("c", fn children -> Enum.map(children, &shift_node(&1, delta)) end)
+    |> update_present("m", &shift_node(&1, delta))
   end
+
+  defp update_present(node, key, fun),
+    do: if(node[key], do: Map.update!(node, key, fun), else: node)
 end
