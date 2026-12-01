@@ -9,7 +9,12 @@ defmodule Mailstore.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
-      deps: deps()
+      deps: deps(),
+      dialyzer: [
+        plt_add_apps: [:mix, :ex_unit],
+        plt_local_path: "priv/plts",
+        flags: [:unmatched_returns, :error_handling]
+      ]
     ]
   end
 
@@ -35,7 +40,10 @@ defmodule Mailstore.MixProject do
       {:broadway_kafka, "== 0.7.1"},
       {:brod, "== 4.7.0"},
       # Cold tier: S3 API (MinIO, AWS S3), SigV4 signing built in.
-      {:req, "== 0.7.5"}
+      {:req, "== 0.7.5"},
+      # Static analysis, dev/test only: `mix credo --strict`, `mix dialyzer`.
+      {:credo, "== 1.7.19", only: [:dev, :test], runtime: false},
+      {:dialyxir, "== 1.4.9", only: [:dev, :test], runtime: false}
     ]
   end
 
