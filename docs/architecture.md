@@ -103,8 +103,8 @@ flowchart TB
   ing --> pipe["Pipeline (Broadway):<br/>4 продюсера, процессоры,<br/>2 батчера"]
 
   app --> imap["Imap"]
-  imap --> l1["Listener :1143<br/>(прямой, ranch)"]
-  imap --> l2["ProxyListener :1144<br/>(PROXY protocol, ranch)"]
+  imap --> l1["Listener :1143<br/>(прямой, ranch; в prod выключен)"]
+  imap --> l2["ProxyListener :1144<br/>(PROXY protocol от trusted_proxies, ranch)"]
   l2 --> c1["Connection<br/>сокет + Session"]
   l2 --> c2["Connection"]
   l1 --> c3["Connection"]

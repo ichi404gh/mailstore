@@ -10,3 +10,8 @@ config :mailstore, Mailstore.Repo, log: false
 # ERL_CRASH_DUMP_SECONDS=0 unless it is set already. Core dumps are the service
 # manager's (systemd LimitCORE=0).
 config :mailstore, :crash_dump, false
+
+# Only the PROXY listener for HAProxy: the direct one takes LOGIN in clear text. Set the
+# listen address and HAProxy's addresses with MAILSTORE_IMAP_IP and
+# MAILSTORE_IMAP_TRUSTED_PROXIES (config/runtime.exs).
+config :mailstore, :imap, port: nil

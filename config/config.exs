@@ -19,10 +19,16 @@ config :mailstore, :account_idle_timeout, :timer.minutes(10)
 # IMAP listener. TLS is terminated in front (HAProxy), so this is plain TCP.
 config :mailstore, :imap,
   enabled: true,
-  # direct connections
+  # Both listeners bind this address only (MAILSTORE_IMAP_IP): a node is reachable from
+  # the network only on the address it is given.
+  ip: "127.0.0.1",
+  # direct connections, LOGIN in clear text (nil turns it off, as in prod)
   port: 1143,
   # HAProxy (TLS on 993) connects here with a PROXY protocol header
   proxy_port: 1144,
+  # Who may send that header (MAILSTORE_IMAP_TRUSTED_PROXIES): addresses or CIDR ranges.
+  # Anyone else could pick the client address that LOGIN limits count.
+  trusted_proxies: ["127.0.0.1", "::1"],
   num_acceptors: 16,
   hibernate_after: 15_000,
   # Connections per listener; past it ranch stops accepting until some close. The VM's

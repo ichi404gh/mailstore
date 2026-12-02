@@ -34,5 +34,5 @@ services:
   haproxy:
     image: haproxy:3.0
     volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
-    ports: ["55501:5001", "55502:5002"]
+    ports: ["127.0.0.1:55501:5001", "127.0.0.1:55502:5002"]
     depends_on: [s1a, s1b, s2a, s2b]

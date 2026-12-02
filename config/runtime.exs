@@ -27,6 +27,24 @@ if port = System.get_env("MAILSTORE_IMAP_PORT") do
          |> Keyword.put(:proxy_port, if(port == "0", do: 0, else: String.to_integer(port) + 1))
 end
 
+# Listen address of both IMAP listeners, e.g. MAILSTORE_IMAP_IP=10.0.0.11 (a private
+# address; HAProxy connects to it). Default: 127.0.0.1.
+if ip = System.get_env("MAILSTORE_IMAP_IP") do
+  config :mailstore, :imap, Keyword.put(Application.get_env(:mailstore, :imap, []), :ip, ip)
+end
+
+# Who may send a PROXY header, e.g. MAILSTORE_IMAP_TRUSTED_PROXIES="10.0.0.5,10.0.1.0/24"
+# (the HAProxy hosts). Default: loopback only.
+if proxies = System.get_env("MAILSTORE_IMAP_TRUSTED_PROXIES") do
+  config :mailstore,
+         :imap,
+         Keyword.put(
+           Application.get_env(:mailstore, :imap, []),
+           :trusted_proxies,
+           String.split(proxies, ",", trim: true)
+         )
+end
+
 # Cluster peers, e.g. MAILSTORE_CLUSTER_NODES="ms1@10.0.0.1,ms2@10.0.0.2" (start each node
 # with --name and the same --cookie).
 if nodes = System.get_env("MAILSTORE_CLUSTER_NODES") do

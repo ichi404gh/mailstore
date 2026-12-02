@@ -23,7 +23,7 @@ topics() {
 case "${1:-}" in
   start)
     docker rm -f "$NAME" >/dev/null 2>&1 || true
-    docker run -d --name "$NAME" -p 9092:9092 \
+    docker run -d --name "$NAME" -p 127.0.0.1:9092:9092 \
       -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
       -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
       -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \

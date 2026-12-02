@@ -4,13 +4,21 @@ defmodule Mailstore.Imap do
   only through `Mailstore.Directory` (LOGIN) and `Mailstore.Mailbox`.
 
   Listeners (plain TCP; TLS is terminated in front by HAProxy, see `deploy/haproxy`):
-    * `port` - direct connections (tests, local clients);
+    * `port` - direct connections (tests, local clients). LOGIN goes over it in clear
+      text, so production turns it off (`nil`);
     * `proxy_port` - for HAProxy: every connection starts with a PROXY protocol header
-      carrying the real client address. Only the load balancer may connect here.
+      carrying the real client address. The header is accepted only from
+      `trusted_proxies`; a connection from anywhere else is closed before it is read,
+      since whoever may send it chooses the client address that LOGIN limits count.
 
-  Config (`config :mailstore, :imap`): `port`, `proxy_port`, `num_acceptors`,
-  `hibernate_after` (ms an idle connection waits before hibernating), `socket_opts`,
-  `drain_spread` and `drain_timeout` (see `drain/1`).
+  Both listen on `ip` only, the loopback address unless configured: a node is reached
+  from the network only on the address it is given.
+
+  Config (`config :mailstore, :imap`): `ip` (address string or tuple), `port` and
+  `proxy_port` (`nil` turns a listener off), `trusted_proxies` (addresses or CIDR
+  ranges as strings, see `parse_cidr/1`), `num_acceptors`, `hibernate_after` (ms an
+  idle connection waits before hibernating), `socket_opts`, `drain_spread` and
+  `drain_timeout` (see `drain/1`).
 
   Start: the listeners open only after the directory has loaded into memory, so that a
   restarted node is not marked up by HAProxy while it is still cold.
@@ -36,8 +44,9 @@ defmodule Mailstore.Imap do
 
   @impl true
   def init(_arg) do
-    config = Application.fetch_env!(:mailstore, :imap)
-    gate = Supervisor.child_spec({Task, fn -> open_when_ready(config) end}, id: :gate)
+    # Built here, so a bad address stops the node at start, not later in the gate task.
+    specs = listeners(Application.fetch_env!(:mailstore, :imap))
+    gate = Supervisor.child_spec({Task, fn -> open_when_ready(specs) end}, id: :gate)
     Supervisor.init([Mailstore.Imap.LoginGuard, gate], strategy: :one_for_one)
   end
 
@@ -46,11 +55,11 @@ defmodule Mailstore.Imap do
   # health check is a TCP connect, would mark the node up and, with leastconn, send it
   # most new clients, since it has no connections. A node whose directory never loads
   # stays out of the pool.
-  defp open_when_ready(config) do
+  defp open_when_ready(specs) do
     started = System.monotonic_time(:millisecond)
     wait_for_directory()
 
-    for spec <- listeners(config), do: {:ok, _} = Supervisor.start_child(__MODULE__, spec)
+    for spec <- specs, do: {:ok, _} = Supervisor.start_child(__MODULE__, spec)
 
     waited = System.monotonic_time(:millisecond) - started
     Logger.info("IMAP: listening, waited #{waited} ms for the directory")
@@ -63,24 +72,39 @@ defmodule Mailstore.Imap do
     end
   end
 
-  defp listeners(config) do
-    plain = listener(@plain, Keyword.fetch!(config, :port), config, false)
+  @doc false
+  # The ranch child specs for a config (public for tests).
+  @spec listeners(keyword) :: [Supervisor.child_spec()]
+  def listeners(config) do
+    ip = parse_ip(Keyword.get(config, :ip, "127.0.0.1"))
 
-    case Keyword.get(config, :proxy_port) do
-      nil -> [plain]
-      port -> [plain, listener(@proxy, port, config, true)]
-    end
+    trusted =
+      config
+      |> Keyword.get(:trusted_proxies, ["127.0.0.1", "::1"])
+      |> Enum.map(&parse_cidr/1)
+
+    specs =
+      for {ref, key, extra, proxy?} <- [
+            {@plain, :port, %{}, false},
+            {@proxy, :proxy_port, %{trusted_proxies: trusted}, true}
+          ],
+          port = Keyword.get(config, key),
+          port != nil,
+          do: listener(ref, ip, port, extra, config, proxy?)
+
+    if specs == [], do: raise(ArgumentError, "IMAP: neither port nor proxy_port is set")
+    specs
   end
 
-  defp listener(ref, port, config, proxy?) do
+  defp listener(ref, ip, port, extra, config, proxy?) do
     :ranch.child_spec(
       ref,
       :ranch_tcp,
-      %{
-        socket_opts: [port: port] ++ Keyword.get(config, :socket_opts, []),
+      Map.merge(extra, %{
+        socket_opts: [ip: ip, port: port] ++ Keyword.get(config, :socket_opts, []),
         num_acceptors: Keyword.get(config, :num_acceptors, 16),
         max_connections: Keyword.get(config, :max_connections, 50_000)
-      },
+      }),
       Mailstore.Imap.Connection,
       hibernate_after: Keyword.get(config, :hibernate_after, 15_000),
       login_timeout: Keyword.get(config, :login_timeout, :timer.seconds(60)),
@@ -88,10 +112,64 @@ defmodule Mailstore.Imap do
     )
   end
 
-  @doc "True once the listeners are open (the directory has loaded) and not drained."
+  @doc """
+  An address as `:inet` wants it, from a string (`"10.0.0.5"`, `"::1"`) or a tuple.
+  Raises `ArgumentError` on anything else.
+  """
+  @spec parse_ip(String.t() | :inet.ip_address()) :: :inet.ip_address()
+  def parse_ip(ip) when is_tuple(ip) do
+    case :inet.ntoa(ip) do
+      {:error, _} -> raise ArgumentError, "IMAP: not an IP address: #{inspect(ip)}"
+      _ -> ip
+    end
+  end
+
+  def parse_ip(ip) when is_binary(ip) do
+    case :inet.parse_strict_address(String.to_charlist(ip)) do
+      {:ok, addr} -> addr
+      {:error, _} -> raise ArgumentError, "IMAP: not an IP address: #{inspect(ip)}"
+    end
+  end
+
+  @doc """
+  A trusted proxy entry for ranch: `"10.0.0.0/8"` is a range, a bare address
+  (`"10.0.0.5"`, `"::1"`) is that address alone. Raises `ArgumentError` on anything
+  else.
+
+      iex> Mailstore.Imap.parse_cidr("10.0.0.0/8")
+      {{10, 0, 0, 0}, 8}
+      iex> Mailstore.Imap.parse_cidr("::1")
+      {{0, 0, 0, 0, 0, 0, 0, 1}, 128}
+  """
+  @spec parse_cidr(String.t()) :: {:inet.ip_address(), 0..128}
+  def parse_cidr(entry) when is_binary(entry) do
+    {addr, len} =
+      case String.split(String.trim(entry), "/") do
+        [addr] -> {parse_ip(addr), nil}
+        [addr, len] -> {parse_ip(addr), parse_len(entry, len)}
+        _ -> raise ArgumentError, "IMAP: not an address or CIDR range: #{inspect(entry)}"
+      end
+
+    max = if tuple_size(addr) == 4, do: 32, else: 128
+
+    cond do
+      len == nil -> {addr, max}
+      len <= max -> {addr, len}
+      true -> raise ArgumentError, "IMAP: prefix longer than the address: #{inspect(entry)}"
+    end
+  end
+
+  defp parse_len(entry, len) do
+    case Integer.parse(len) do
+      {n, ""} when n >= 0 -> n
+      _ -> raise ArgumentError, "IMAP: not a CIDR prefix length: #{inspect(entry)}"
+    end
+  end
+
+  @doc "True once a listener is open (the directory has loaded) and not drained."
   @spec listening?() :: boolean
   def listening? do
-    Map.has_key?(:ranch.info(), @plain) and :ranch.get_status(@plain) == :running
+    Enum.any?(started_listeners(), &(:ranch.get_status(&1) == :running))
   end
 
   @doc "Waits until `listening?/0` (tests, scripts that start the app and connect)."
@@ -112,7 +190,7 @@ defmodule Mailstore.Imap do
 
   @doc """
   Port of the direct listener (useful when configured with port 0). Raises when the
-  listener is not open yet.
+  listener is not open yet or turned off.
   """
   @spec port() :: :inet.port_number() | :undefined
   def port, do: :ranch.get_port(@plain)
