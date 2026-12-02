@@ -25,6 +25,15 @@ config :mailstore, :imap,
   proxy_port: 1144,
   num_acceptors: 16,
   hibernate_after: 15_000,
+  # Connections per listener; past it ranch stops accepting until some close. The VM's
+  # port limit (+Q, 65 536 by default) must leave room for Postgres and Kafka sockets.
+  max_connections: 50_000,
+  # A client has this long from connecting to LOGIN, however much it sends.
+  login_timeout: 60_000,
+  # The largest literal after LOGIN, i.e. the largest message APPEND accepts.
+  max_literal: 64 * 1024 * 1024,
+  # A failed LOGIN waits this long times the failures so far on the connection.
+  login_failure_delay: 1_000,
   # On shutdown (SIGTERM): BYE to all connections spread over drain_spread ms, then wait
   # for them up to drain_timeout ms from the start. The stop timeout of the process
   # manager (systemd, Docker, Kubernetes) must be longer. See Mailstore.Imap.drain/1.
@@ -104,5 +113,13 @@ config :mailstore, :delivery_dedup_days, 8
 
 # PBKDF2 cost for new password hashes.
 config :mailstore, :pbkdf2_iterations, 100_000
+
+# Failed LOGINs per client address and per user name in a window, per node
+# (Mailstore.Imap.LoginGuard): over the limit, LOGIN is refused until the window ends.
+config :mailstore, :login_guard, window_ms: :timer.minutes(10), max_per_ip: 50, max_per_user: 20
+
+# Password hashes computed at once per node, and callers that may wait for a slot
+# (Mailstore.Directory.HashGate). Default concurrency: half the schedulers.
+config :mailstore, :hash_gate, queue: 256
 
 import_config "#{config_env()}.exs"

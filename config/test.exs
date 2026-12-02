@@ -28,7 +28,8 @@ config :mailstore, :imap,
   proxy_port: 0,
   num_acceptors: 4,
   drain_spread: 0,
-  drain_timeout: 1_000
+  drain_timeout: 1_000,
+  login_failure_delay: 0
 
 config :mailstore, :pbkdf2_iterations, 1_000
 

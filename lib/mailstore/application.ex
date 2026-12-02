@@ -17,6 +17,7 @@ defmodule Mailstore.Application do
         {DynamicSupervisor, name: Mailstore.Shards.RepoSupervisor, strategy: :one_for_one},
         Mailstore.Shards.Registry,
         Mailstore.Directory.Cache,
+        Mailstore.Directory.HashGate,
         Mailstore.Cluster,
         Mailstore.Mailbox.Supervisor
       ] ++

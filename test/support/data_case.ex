@@ -6,6 +6,7 @@ defmodule Mailstore.DataCase do
   """
   use ExUnit.CaseTemplate
   alias Mailstore.Directory.Cache
+  alias Mailstore.Imap.LoginGuard
   alias Mailstore.Mailbox.AccountSupervisor
 
   using do
@@ -35,6 +36,7 @@ defmodule Mailstore.DataCase do
           )
 
     Cache.reset()
+    LoginGuard.reset()
     Mailstore.Mailbox.ensure_partitions()
     :ok
   end

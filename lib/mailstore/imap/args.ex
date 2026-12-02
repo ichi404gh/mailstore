@@ -30,13 +30,35 @@ defmodule Mailstore.Imap.Args do
 
   def uids(_token, _map, _uid?), do: :error
 
-  @doc "A flag list, parenthesized or not: `(\\Seen $Work)` or `\\Seen $Work`."
+  @max_flags 64
+  @max_keyword_bytes 128
+
+  @doc """
+  A flag list, parenthesized or not: `(\\Seen $Work)` or `\\Seen $Work`.
+
+  Keywords are stored and later sent to every client of the account unquoted, in
+  FLAGS and FETCH responses, so only RFC 3501 atoms are accepted: printable ASCII
+  without `(){ %*"\\]`, at most #{@max_keyword_bytes} bytes; at most #{@max_flags} flags.
+  """
   @spec flags([Parser.token()]) :: {:ok, [binary]} | {:error, binary}
   def flags([{:list, flags}]), do: flags(flags)
 
   def flags(flags) do
-    if Enum.all?(flags, &match?({:atom, _}, &1)),
-      do: {:ok, for({:atom, f} <- flags, do: f)},
-      else: {:error, "Invalid flags"}
+    cond do
+      not Enum.all?(flags, &match?({:atom, _}, &1)) -> {:error, "Invalid flags"}
+      length(flags) > @max_flags -> {:error, "Too many flags"}
+      Enum.all?(flags, fn {:atom, f} -> flag?(f) end) -> {:ok, for({:atom, f} <- flags, do: f)}
+      true -> {:error, "Invalid flag"}
+    end
   end
+
+  defp flag?("\\" <> name), do: atom?(name)
+  defp flag?(keyword), do: byte_size(keyword) <= @max_keyword_bytes and atom?(keyword)
+
+  # atom-specials: ( ) { SP CTL % * " \ ]
+  defp atom?(""), do: false
+
+  defp atom?(s),
+    do:
+      for(<<c <- s>>, reduce: true, do: (ok -> ok and c in 0x21..0x7E and c not in ~c'(){%*"\\]'))
 end

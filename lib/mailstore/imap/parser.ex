@@ -4,8 +4,11 @@ defmodule Mailstore.Imap.Parser do
   included) into `{tag, command, args}`.
 
   Tokens: `{:atom, bin}`, `{:string, bin}` (quoted or literal), `{:list, tokens}`.
-  An atom may contain a bracketed section with spaces, so fetch attributes such as
-  `BODY.PEEK[HEADER.FIELDS (FROM TO)]<0.100>` stay one token.
+  After `BODY` or `BODY.PEEK` an atom may contain a bracketed section with spaces, so
+  fetch attributes such as `BODY.PEEK[HEADER.FIELDS (FROM TO)]<0.100>` stay one token.
+  Nowhere else does a `[` change tokenizing, and no token but a literal may contain CR
+  or LF: those come from the client's bytes, and would otherwise reach responses,
+  flags and logs.
   """
 
   @typedoc "An argument: atom (bare word), string (quoted or literal), parenthesized list."
@@ -88,21 +91,41 @@ defmodule Mailstore.Imap.Parser do
 
   defp atom_length(bin, i, bracket) do
     case :binary.at(bin, i) do
+      c when c in [?\r, ?\n] -> i
       ?] when bracket -> atom_length(bin, i + 1, false)
       _ when bracket -> atom_length(bin, i + 1, true)
-      ?[ -> atom_length(bin, i + 1, true)
-      c when c in [?\s, ?(, ?), ?", ?\r, ?\n] -> i
+      ?[ -> atom_length(bin, i + 1, section_start?(binary_part(bin, 0, i)))
+      c when c in [?\s, ?(, ?), ?"] -> i
       _ -> atom_length(bin, i + 1, false)
     end
   end
 
-  defp quoted(<<?\\, c, rest::binary>>, acc), do: quoted(rest, [c | acc])
+  # FETCH body sections are the only bracketed syntax in client commands.
+  defp section_start?(prefix), do: String.upcase(prefix) in ["BODY", "BODY.PEEK"]
 
-  defp quoted(<<?", rest::binary>>, acc),
-    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  # Built from slices of the input, not byte by byte: a quoted string may be long.
+  defp quoted(bin, acc) do
+    case :binary.match(bin, [<<?">>, <<?\\>>, "\r", "\n"]) do
+      {i, 1} -> quoted_special(bin, i, [binary_part(bin, 0, i) | acc])
+      :nomatch -> {:error, "Unterminated quoted string"}
+    end
+  end
 
-  defp quoted(<<c, rest::binary>>, acc), do: quoted(rest, [c | acc])
-  defp quoted(<<>>, _acc), do: {:error, "Unterminated quoted string"}
+  defp quoted_special(bin, i, acc) do
+    case bin do
+      <<_::binary-size(^i), ?", rest::binary>> ->
+        {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+
+      <<_::binary-size(^i), ?\\, c, rest::binary>> when c not in [?\r, ?\n] ->
+        quoted(rest, [c | acc])
+
+      <<_::binary-size(^i), ?\\>> ->
+        {:error, "Unterminated quoted string"}
+
+      _cr_or_lf ->
+        {:error, "CR or LF in a quoted string"}
+    end
+  end
 
   defp literal(bin) do
     with [_, digits] <- Regex.run(~r/^(\d+)\+?\}\r\n/, bin),

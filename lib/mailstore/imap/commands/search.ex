@@ -12,7 +12,7 @@ defmodule Mailstore.Imap.Commands.Search do
   @behaviour Mailstore.Imap.Command
 
   alias Mailstore.Core.UidMap
-  alias Mailstore.Imap.{Command, Response}
+  alias Mailstore.Imap.{Batching, Command, Response}
   alias Mailstore.Imap.Search, as: Criteria
   alias Mailstore.Imap.Session.Updates
   alias Mailstore.Mailbox
@@ -64,23 +64,43 @@ defmodule Mailstore.Imap.Commands.Search do
           seq != nil,
           do: %{uid: uid, seq: seq}
     else
-      rows = Mailbox.fetch_flag_rows(s.account.tenant_id, s.folder.id, candidates)
-      Criteria.run(tree, with_seq(rows, s.map, %{}), ctx)
+      # Flag rows are narrow: bigger batches than for envelopes and bodies.
+      candidates
+      |> all_or(s.map)
+      |> Enum.chunk_every(5_000)
+      |> Enum.flat_map(fn uids ->
+        rows = Mailbox.fetch_flag_rows(s.account.tenant_id, s.folder.id, uids)
+        tree |> Criteria.run(with_seq(rows, s.map, %{}), ctx) |> Enum.map(&hit/1)
+      end)
     end
   end
 
+  # Batch by batch (Mailstore.Imap.Batching); only the numbers of matches are kept.
   defp by_content(s, tree, candidates, ctx) do
     %{account: %{tenant_id: tenant_id}, folder: %{id: folder_id}} = s
-    uids = all_or(candidates, s.map)
+    body? = Criteria.needs_body?(tree)
 
+    candidates
+    |> all_or(s.map)
+    |> Batching.chunks()
+    |> Enum.flat_map(fn uids ->
+      tenant_id
+      |> Mailbox.fetch_meta(folder_id, uids)
+      |> Batching.body_groups(fn _row -> body? end)
+      |> Enum.flat_map(&match_group(s, tree, ctx, &1, body?))
+    end)
+  end
+
+  defp match_group(s, tree, ctx, rows, body?) do
     raws =
-      if Criteria.needs_body?(tree),
-        do: Mailbox.fetch_raw_many(tenant_id, folder_id, uids),
+      if body?,
+        do: Mailbox.fetch_raw_many(s.account.tenant_id, s.folder.id, Enum.map(rows, & &1.uid)),
         else: %{}
 
-    rows = Mailbox.fetch_meta(tenant_id, folder_id, uids)
-    Criteria.run(tree, with_seq(rows, s.map, raws), ctx)
+    tree |> Criteria.run(with_seq(rows, s.map, raws), ctx) |> Enum.map(&hit/1)
   end
+
+  defp hit(m), do: %{uid: m.uid, seq: m.seq}
 
   defp all_or(:all, map), do: UidMap.to_list(map)
   defp all_or(uids, _map), do: uids

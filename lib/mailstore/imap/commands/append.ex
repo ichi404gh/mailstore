@@ -41,8 +41,12 @@ defmodule Mailstore.Imap.Commands.Append do
     end
   end
 
-  defp parse_option({:list, flags}, {:ok, _, date, raw}),
-    do: {:cont, {:ok, for({:atom, f} <- flags, do: f), date, raw}}
+  defp parse_option({:list, _} = flags, {:ok, _, date, raw}) do
+    case Args.flags([flags]) do
+      {:ok, flags} -> {:cont, {:ok, flags, date, raw}}
+      {:error, _} = error -> {:halt, error}
+    end
+  end
 
   defp parse_option({:string, date}, {:ok, flags, _, raw}) do
     case Format.parse_datetime(date) do

@@ -298,8 +298,21 @@ defmodule Mailstore.Imap.Search do
   `msgs` carry the fields `needs/1` asked for; `:raw` may be nil.
   """
   @spec run(key, [msg], context) :: [msg] when msg: message
-  def run(tree, msgs, %{max_seq: _, max_uid: _} = ctx),
-    do: Enum.filter(msgs, &match(tree, &1, ctx))
+  def run(tree, msgs, %{max_seq: _, max_uid: _} = ctx) do
+    tree = resolve_sets(tree, ctx)
+    Enum.filter(msgs, &match(tree, &1, ctx))
+  end
+
+  # Message sets become sorted intervals once, so matching costs a binary search per
+  # message instead of a walk over every range the client wrote.
+  defp resolve_sets({:seqset, r}, ctx), do: {:seq_in, set_tuple(r, ctx.max_seq)}
+  defp resolve_sets({:uidset, r}, ctx), do: {:uid_in, set_tuple(r, ctx.max_uid)}
+  defp resolve_sets({:and, keys}, ctx), do: {:and, Enum.map(keys, &resolve_sets(&1, ctx))}
+  defp resolve_sets({:or, a, b}, ctx), do: {:or, resolve_sets(a, ctx), resolve_sets(b, ctx)}
+  defp resolve_sets({:not, a}, ctx), do: {:not, resolve_sets(a, ctx)}
+  defp resolve_sets(key, _ctx), do: key
+
+  defp set_tuple(ranges, max), do: ranges |> SequenceSet.intervals(max) |> List.to_tuple()
 
   defp match(:all, _m, _), do: true
   defp match(:none, _m, _), do: false
@@ -310,8 +323,8 @@ defmodule Mailstore.Imap.Search do
   defp match({:flag, name, want}, m, _), do: has_flag?(m.flags, name) == want
   defp match({:larger, n}, m, _), do: m.size > n
   defp match({:smaller, n}, m, _), do: m.size < n
-  defp match({:seqset, r}, m, ctx), do: SequenceSet.member?(r, m.seq, ctx.max_seq)
-  defp match({:uidset, r}, m, ctx), do: SequenceSet.member?(r, m.uid, ctx.max_uid)
+  defp match({:seq_in, t}, m, _), do: SequenceSet.member_of_tuple?(t, m.seq)
+  defp match({:uid_in, t}, m, _), do: SequenceSet.member_of_tuple?(t, m.uid)
   defp match({:body, s}, m, _), do: contains?(body_text(m.raw), s)
   defp match({:text, s}, m, _), do: contains?(m.raw, s)
 

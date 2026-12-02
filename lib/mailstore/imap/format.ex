@@ -19,7 +19,8 @@ defmodule Mailstore.Imap.Format do
   @spec literal(binary) :: iodata
   def literal(s), do: ["{", Integer.to_string(byte_size(s)), "}\r\n", s]
 
-  defp quotable?(s), do: byte_size(s) <= 1024 and s =~ ~r/^[\x20-\x7e]*$/
+  # \z, not $: PCRE's $ also matches before a final LF, which would go out quoted.
+  defp quotable?(s), do: byte_size(s) <= 1024 and s =~ ~r/\A[\x20-\x7e]*\z/
 
   defp escape(s), do: s |> String.replace("\\", "\\\\") |> String.replace(~s("), ~s(\\"))
 

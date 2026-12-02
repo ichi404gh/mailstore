@@ -12,6 +12,10 @@ defmodule Mailstore.Imap.Connection do
   Drain (`Mailstore.Imap.drain/1` sends `:drain`): the connection says `* BYE` and closes
   between commands. With part of a command or a literal in the buffer it waits for the
   command to complete, runs it, and closes after the reply.
+
+  Before LOGIN a connection gets `:login_timeout` ms in all (default 60 s, not extended
+  by traffic) and small size caps (`Mailstore.Imap.Framing.limits/1`); the autologout
+  starts with LOGIN.
   """
   @behaviour :ranch_protocol
   use GenServer, restart: :temporary
@@ -19,6 +23,7 @@ defmodule Mailstore.Imap.Connection do
   alias Mailstore.Imap.{Framing, Session}
 
   @autologout :timer.minutes(31)
+  @login_timeout :timer.seconds(60)
 
   # `{active, N}` instead of re-arming `{active, :once}` after every command: re-arming
   # makes the inet driver try a read right away, and when nothing is there it keeps the
@@ -43,6 +48,8 @@ defmodule Mailstore.Imap.Connection do
     client = client || peer(transport, socket)
     {ok, closed, error, passive} = transport.messages()
     :telemetry.execute([:mailstore, :imap, :connection, :open], %{count: 1}, %{client: client})
+    # Long responses (FETCH of many messages) go out batch by batch, not all at the end.
+    writer = fn out -> transport.send(socket, out) end
 
     state = %{
       socket: socket,
@@ -50,7 +57,7 @@ defmodule Mailstore.Imap.Connection do
       tags: {ok, closed, error, passive},
       buffer: "",
       framing: Framing.new(),
-      session: Session.new(),
+      session: Session.new(client: client, writer: writer),
       actor: nil,
       actor_ref: nil,
       autologout: nil,
@@ -62,10 +69,13 @@ defmodule Mailstore.Imap.Connection do
     transport.send(socket, Session.greeting())
     :ok = transport.setopts(socket, active: @active_n, mode: :binary)
 
+    login_timer =
+      Process.send_after(self(), :autologout, Keyword.get(opts, :login_timeout, @login_timeout))
+
     :gen_server.enter_loop(
       __MODULE__,
       [hibernate_after: Keyword.get(opts, :hibernate_after, 15_000)],
-      arm_autologout(state)
+      %{state | autologout: login_timer}
     )
   end
 
@@ -74,7 +84,7 @@ defmodule Mailstore.Imap.Connection do
 
   @impl true
   def handle_info({tag, _socket, data}, %{tags: {tag, _, _, _}} = st) do
-    st = arm_autologout(%{st | buffer: st.buffer <> data})
+    st = refresh_autologout(%{st | buffer: st.buffer <> data})
 
     case process(st) do
       {:ok, %{draining: true, buffer: ""} = st} ->
@@ -89,9 +99,12 @@ defmodule Mailstore.Imap.Connection do
     end
   end
 
+  # The socket may have been closed by a failed send meanwhile.
   def handle_info({tag, _socket}, %{tags: {_, _, _, tag}} = st) do
-    :ok = st.transport.setopts(st.socket, active: @active_n)
-    {:noreply, st}
+    case st.transport.setopts(st.socket, active: @active_n) do
+      :ok -> {:noreply, st}
+      {:error, _} -> {:stop, :normal, st}
+    end
   end
 
   def handle_info({tag, _socket}, %{tags: {_, tag, _, _}} = st), do: {:stop, :normal, st}
@@ -167,8 +180,15 @@ defmodule Mailstore.Imap.Connection do
       {:command, command, rest, framing} ->
         {out, session} = Session.handle_command(command, st.session)
         send_out(st, out)
+        framing = Framing.put_state(framing, auth_state(session))
         st = track_actor(%{st | buffer: rest, framing: framing, session: session})
+        st = refresh_autologout(st)
         if Session.logout?(session), do: {:stop, st}, else: process(st)
+
+      # The client waits for "+" and sends nothing more of this command.
+      {:too_big, line, rest, framing} ->
+        send_out(st, [tag_of(line), " NO [TOOBIG] Literal too large\r\n"])
+        process(%{st | buffer: rest, framing: framing})
 
       {:continue, framing} ->
         send_out(st, "+ Ready for literal data\r\n")
@@ -189,9 +209,25 @@ defmodule Mailstore.Imap.Connection do
     {:stop, :normal, st}
   end
 
-  defp arm_autologout(st) do
-    if st.autologout, do: :ok = Process.cancel_timer(st.autologout, info: false)
-    %{st | autologout: Process.send_after(self(), :autologout, @autologout)}
+  # After LOGIN every client byte restarts the autologout; before it, the login
+  # deadline set at connect stands.
+  defp refresh_autologout(st) do
+    if Session.authenticated?(st.session) do
+      if st.autologout, do: :ok = Process.cancel_timer(st.autologout, info: false)
+      %{st | autologout: Process.send_after(self(), :autologout, @autologout)}
+    else
+      st
+    end
+  end
+
+  defp auth_state(session),
+    do: if(Session.authenticated?(session), do: :authenticated, else: :not_authenticated)
+
+  defp tag_of(line) do
+    case :binary.split(line, [" ", "\r", "\n"]) do
+      [tag, _] when tag != "" -> tag
+      _ -> "*"
+    end
   end
 
   # Monitor the account actor of the selected folder, so its death triggers a resync.

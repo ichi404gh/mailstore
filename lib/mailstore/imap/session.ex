@@ -39,7 +39,11 @@ defmodule Mailstore.Imap.Session do
           pending: [Updates.event()],
           idle_tag: binary | nil,
           keywords: MapSet.t(String.t()),
-          recent: MapSet.t(pos_integer)
+          recent: MapSet.t(pos_integer),
+          client: :inet.ip_address() | nil,
+          writer: (iodata -> term) | nil,
+          failed_logins: non_neg_integer,
+          preauth_commands: non_neg_integer
         }
 
   defstruct state: :not_authenticated,
@@ -57,7 +61,13 @@ defmodule Mailstore.Imap.Session do
             idle_tag: nil,
             # Keywords announced in FLAGS, and UIDs that are \Recent in this session.
             keywords: MapSet.new(),
-            recent: MapSet.new()
+            recent: MapSet.new(),
+            # The client's address (from the PROXY header behind HAProxy), for login limits.
+            client: nil,
+            # Sends output right away (the connection's socket); nil collects it instead.
+            writer: nil,
+            failed_logins: 0,
+            preauth_commands: 0
 
   # Command => {handler, state it requires}. `:authenticated` also allows `:selected`.
   @commands %{
@@ -102,9 +112,17 @@ defmodule Mailstore.Imap.Session do
   # Commands that address messages by sequence number: EXPUNGE stays queued after them.
   @no_expunge ~w(FETCH STORE SEARCH)
 
-  @doc "A session before LOGIN."
-  @spec new() :: t
-  def new, do: %__MODULE__{}
+  # A client that has not logged in after this many commands is not going to.
+  @max_preauth_commands 20
+
+  @doc """
+  A session before LOGIN. Options: `:client` (the client's IP address) and `:writer`
+  (a function that sends output to the client at once, so long responses go out piece
+  by piece; without one, `handle_command/2` returns all output).
+  """
+  @spec new(keyword) :: t
+  def new(opts \\ []),
+    do: %__MODULE__{client: Keyword.get(opts, :client), writer: Keyword.get(opts, :writer)}
 
   @doc "The server greeting, sent when the client connects."
   @spec greeting() :: String.t()
@@ -121,6 +139,22 @@ defmodule Mailstore.Imap.Session do
   @doc "Is the session in IDLE, waiting for DONE?"
   @spec idle?(t) :: boolean
   def idle?(%__MODULE__{idle_tag: tag}), do: tag != nil
+
+  @doc "Has the client logged in (any state after LOGIN, logout aside)?"
+  @spec authenticated?(t) :: boolean
+  def authenticated?(%__MODULE__{state: state}), do: state in [:authenticated, :selected]
+
+  @doc """
+  Output produced while a command runs, e.g. one batch of FETCH responses: sent at once
+  through the session's writer (and `acc` returned as is), or appended to `acc`.
+  """
+  @spec emit(t, iodata, iodata) :: iodata
+  def emit(%__MODULE__{writer: nil}, acc, out), do: [acc, out]
+
+  def emit(%__MODULE__{writer: writer}, acc, out) do
+    writer.(out)
+    acc
+  end
 
   @doc "The account actor of the selected folder, which the connection should monitor."
   @spec actor(t) :: pid | nil
@@ -139,6 +173,13 @@ defmodule Mailstore.Imap.Session do
       {"* BAD Expected DONE\r\n", s}
     end
   end
+
+  def handle_command(_line, %__MODULE__{state: :not_authenticated} = s)
+      when s.preauth_commands >= @max_preauth_commands,
+      do: {Response.bye("Too many commands without login"), %{s | state: :logout}}
+
+  def handle_command(line, %__MODULE__{state: :not_authenticated} = s),
+    do: run_line(line, %{s | preauth_commands: s.preauth_commands + 1})
 
   def handle_command(line, s) do
     case Updates.take_folder_changes(s) do
@@ -174,10 +215,13 @@ defmodule Mailstore.Imap.Session do
   end
 
   defp run_measured(cmd, args, s) do
-    :telemetry.span([:mailstore, :imap, :command], %{command: cmd}, fn ->
+    # The name is the client's: stats keyed on any name would grow without bound.
+    name = if Map.has_key?(@commands, cmd), do: cmd, else: "UNKNOWN"
+
+    :telemetry.span([:mailstore, :imap, :command], %{command: name}, fn ->
       {_untagged, completion, _s} = result = run(cmd, args, s)
       status = if completion == :idle, do: :idle, else: elem(completion, 0)
-      {result, %{command: cmd, status: status}}
+      {result, %{command: name, status: status}}
     end)
   end
 
@@ -224,8 +268,17 @@ defmodule Mailstore.Imap.Session do
       Logger.warning("IMAP #{cmd}: storage unavailable: #{Exception.message(e)}")
       Command.no(s, "[UNAVAILABLE] Mail storage temporarily unavailable, try again")
     else
-      Logger.error("IMAP #{cmd} failed: " <> Exception.format(:error, e, stacktrace))
+      # Without the call arguments: they may hold a password or message data.
+      Logger.error(
+        "IMAP #{cmd} failed: " <>
+          Exception.format_banner(:error, e) <>
+          "\n" <> Exception.format_stacktrace(Enum.map(stacktrace, &arity_only/1))
+      )
+
       Command.no(s, "[SERVERBUG] Internal error")
     end
   end
+
+  defp arity_only({m, f, args, loc}) when is_list(args), do: {m, f, length(args), loc}
+  defp arity_only(entry), do: entry
 end

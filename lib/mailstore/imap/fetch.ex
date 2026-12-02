@@ -57,6 +57,12 @@ defmodule Mailstore.Imap.Fetch do
   def parse([{:list, tokens}]), do: parse_items(tokens)
   def parse(tokens), do: parse_items(tokens)
 
+  # Each body section is rendered from the message for every item that asks for it, so
+  # repeating one (or asking for many) multiplies the response: identical items are
+  # merged, and the number of items and of body sections is capped.
+  @max_items 32
+  @max_sections 8
+
   defp parse_items([]), do: {:error, "No fetch items"}
 
   defp parse_items(tokens) do
@@ -64,13 +70,30 @@ defmodule Mailstore.Imap.Fetch do
     |> Enum.reduce_while({:ok, []}, fn
       {:atom, a}, {:ok, acc} ->
         case item(a) do
-          {:ok, items} -> {:cont, {:ok, acc ++ items}}
+          {:ok, items} -> {:cont, {:ok, Enum.reverse(items, acc)}}
           {:error, _} = e -> {:halt, e}
         end
 
       _, _ ->
         {:halt, {:error, "Invalid fetch item"}}
     end)
+    |> case do
+      {:ok, items} -> limit(items |> Enum.reverse() |> Enum.uniq())
+      error -> error
+    end
+  end
+
+  defp limit(items) do
+    cond do
+      length(items) > @max_items ->
+        {:error, "Too many fetch items"}
+
+      Enum.count(items, &match?({:body, _, _, _, _}, &1)) > @max_sections ->
+        {:error, "Too many body sections"}
+
+      true ->
+        {:ok, items}
+    end
   end
 
   # A flat keyword table: its branches are not logic to split up.

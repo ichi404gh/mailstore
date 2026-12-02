@@ -43,26 +43,59 @@ defmodule Mailstore.Imap.SequenceSet do
     end
   end
 
-  @doc "Is `n` in the set, given the largest number in use?"
-  @spec member?([range], pos_integer, max :: non_neg_integer) :: boolean
-  def member?(ranges, n, max) do
-    Enum.any?(ranges, fn {a, b} ->
+  @typedoc "The set resolved against the largest number: sorted, disjoint, ascending."
+  @type intervals :: [{non_neg_integer, non_neg_integer}]
+
+  @doc """
+  The set as sorted, disjoint `{lo, hi}` intervals, given the largest number in use.
+  Overlapping and adjacent ranges are merged first, so `1:*,1:*,...` costs no more
+  than `1:*` when the numbers are expanded.
+  """
+  @spec intervals([range], max :: non_neg_integer) :: intervals
+  def intervals(ranges, max) do
+    ranges
+    |> Enum.map(fn {a, b} ->
       {a, b} = {resolve(a, max), resolve(b, max)}
-      n >= min(a, b) and n <= max(a, b)
+      {min(a, b), max(a, b)}
     end)
+    |> Enum.sort()
+    |> Enum.reduce([], fn
+      {lo, hi}, [{plo, phi} | rest] when lo <= phi + 1 -> [{plo, max(hi, phi)} | rest]
+      interval, acc -> [interval | acc]
+    end)
+    |> Enum.reverse()
+  end
+
+  @doc "Is `n` in the set, given the largest number in use?"
+  @spec member?([range], non_neg_integer, max :: non_neg_integer) :: boolean
+  def member?(ranges, n, max),
+    do: ranges |> intervals(max) |> List.to_tuple() |> member_of_tuple?(n)
+
+  @doc """
+  Is `n` in `intervals/2` turned into a tuple (`List.to_tuple/1`)? A binary search, for
+  testing many numbers against one set at any number of ranges.
+  """
+  @spec member_of_tuple?(tuple, non_neg_integer) :: boolean
+  def member_of_tuple?(intervals, n), do: search(intervals, n, 0, tuple_size(intervals) - 1)
+
+  defp search(_t, _n, lo, hi) when lo > hi, do: false
+
+  defp search(t, n, lo, hi) do
+    mid = div(lo + hi, 2)
+
+    case elem(t, mid) do
+      {a, _} when n < a -> search(t, n, lo, mid - 1)
+      {_, b} when n > b -> search(t, n, mid + 1, hi)
+      _ -> true
+    end
   end
 
   @doc "UIDs of the map that the UID set selects, ascending. Cost follows the result size."
   @spec uids([range], UidMap.t()) :: [pos_integer]
   def uids(ranges, map) do
-    max = UidMap.max_uid(map)
-
     ranges
-    |> Enum.flat_map(fn {a, b} ->
-      {a, b} = {resolve(a, max), resolve(b, max)}
-      UidMap.uids_between(map, min(a, b), max(a, b))
-    end)
-    |> sort_unique(length(ranges))
+    |> intervals(UidMap.max_uid(map))
+    |> Enum.flat_map(fn {lo, hi} -> UidMap.uids_between(map, lo, hi) end)
   end
 
   @doc "Sequence numbers (1..size) the set selects, ascending."
@@ -71,17 +104,12 @@ defmodule Mailstore.Imap.SequenceSet do
 
   def seqs(ranges, size) do
     ranges
-    |> Enum.flat_map(fn {a, b} ->
-      {a, b} = {resolve(a, size), resolve(b, size)}
-      {lo, hi} = {max(min(a, b), 1), min(max(a, b), size)}
+    |> intervals(size)
+    |> Enum.flat_map(fn {lo, hi} ->
+      {lo, hi} = {max(lo, 1), min(hi, size)}
       if lo <= hi, do: Enum.to_list(lo..hi), else: []
     end)
-    |> sort_unique(length(ranges))
   end
-
-  # One range already yields an ascending list without duplicates.
-  defp sort_unique(list, 1), do: list
-  defp sort_unique(list, _), do: list |> Enum.sort() |> Enum.dedup()
 
   @doc "Compact form of a sorted list of numbers, e.g. [1,2,3,5] -> \"1:3,5\"."
   @spec format([pos_integer]) :: String.t()

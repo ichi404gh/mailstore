@@ -12,7 +12,7 @@ defmodule Mailstore.Directory do
   """
   import Ecto.Query, only: [from: 2]
   alias Mailstore.Core.Rules
-  alias Mailstore.Directory.{Cache, Password, Queries}
+  alias Mailstore.Directory.{Cache, HashGate, Password, Queries}
   alias Mailstore.Directory.Schemas.{Account, DeliveryRule, Domain, Forwarding, Tenant}
   alias Mailstore.{Mailbox, Repo, Shards}
 
@@ -137,30 +137,66 @@ defmodule Mailstore.Directory do
 
   @doc """
   IMAP LOGIN: `{:ok, account}` or `{:error, :invalid_credentials}` (no hint which part
-  was wrong; an inactive account is invalid too).
+  was wrong; an inactive account is invalid too). `{:error, :busy}` when the node is
+  computing as many password hashes as it allows and its queue is full
+  (`Mailstore.Directory.HashGate`): try again later.
+
+  An unknown address costs a hash too, so response times do not tell which addresses
+  exist.
   """
-  @spec authenticate(String.t(), String.t()) :: {:ok, account} | {:error, :invalid_credentials}
+  @spec authenticate(String.t(), String.t()) ::
+          {:ok, account} | {:error, :invalid_credentials | :busy}
   def authenticate(address, password) do
-    with {:ok, account} <- lookup_account(address),
-         true <- verify(account, password) do
-      {:ok, account}
-    else
-      _ -> {:error, :invalid_credentials}
+    case lookup_account(address) do
+      {:ok, account} ->
+        verify(account, password)
+
+      {:error, _} ->
+        unknown_address(password)
+    end
+  end
+
+  defp unknown_address(password) do
+    case HashGate.run(fn -> Password.verify(dummy_hash(), password) end) do
+      {:ok, _} -> {:error, :invalid_credentials}
+      {:error, :busy} -> {:error, :busy}
     end
   end
 
   # PBKDF2 only on a cache miss; only successes are remembered.
   defp verify(account, password) do
-    cond do
-      Cache.loaded?() and Cache.auth_ok?(account, password) ->
-        true
+    if Cache.loaded?() and Cache.auth_ok?(account, password),
+      do: {:ok, account},
+      else: verify_hash(account, password)
+  end
 
-      Password.verify(account.password_hash, password) ->
+  defp verify_hash(account, password) do
+    # An account without a password costs a hash as well (and never matches).
+    hash = account.password_hash || dummy_hash()
+
+    case HashGate.run(fn -> Password.verify(hash, password) end) do
+      {:ok, true} when account.password_hash != nil ->
         if Cache.loaded?(), do: Cache.remember_auth(account, password)
-        true
+        {:ok, account}
 
-      true ->
-        false
+      {:ok, _no_match} ->
+        {:error, :invalid_credentials}
+
+      {:error, :busy} ->
+        {:error, :busy}
+    end
+  end
+
+  # A hash of a random password at the configured cost, made once per node.
+  defp dummy_hash do
+    case :persistent_term.get({__MODULE__, :dummy_hash}, nil) do
+      nil ->
+        hash = Password.hash(Base.encode64(:crypto.strong_rand_bytes(18)))
+        :persistent_term.put({__MODULE__, :dummy_hash}, hash)
+        hash
+
+      hash ->
+        hash
     end
   end
 

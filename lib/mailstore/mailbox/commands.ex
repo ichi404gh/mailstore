@@ -580,19 +580,24 @@ defmodule Mailstore.Mailbox.Commands do
 
     policy = Map.new(policies, fn [uid, r] -> {uid, r} end)
 
-    rows =
-      for {src, {codec, data}} <- Cold.read(repo, src_folder_id, cold_src) do
-        %{
-          folder_id: dst_folder_id,
-          uid: dst_of[src],
-          stored_at: stored_at,
-          retention: policy[src],
-          codec: codec,
-          data: data
-        }
-      end
+    # A batch at a time: a COPY of a whole folder must not hold all its bodies at once.
+    cold_src
+    |> Enum.chunk_every(100)
+    |> Enum.each(fn src_uids ->
+      rows =
+        for {src, {codec, data}} <- Cold.read(repo, src_folder_id, src_uids) do
+          %{
+            folder_id: dst_folder_id,
+            uid: dst_of[src],
+            stored_at: stored_at,
+            retention: policy[src],
+            codec: codec,
+            data: data
+          }
+        end
 
-    rows |> Enum.chunk_every(1_000) |> Enum.each(&repo.insert_all(MessageBody, &1))
+      repo.insert_all(MessageBody, rows)
+    end)
   end
 
   ## Folders

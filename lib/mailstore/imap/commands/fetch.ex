@@ -7,11 +7,14 @@ defmodule Mailstore.Imap.Commands.Fetch do
   part sections, raw bodies only for body sections (or for old rows stored without a
   MIME tree). A non-PEEK body section sets `\\Seen`, and the new flags are reported in
   the same response.
+
+  Messages are read and answered in batches (`Mailstore.Imap.Batching`): with a
+  connection behind the session, each batch is sent before the next is read.
   """
   @behaviour Mailstore.Imap.Command
 
   alias Mailstore.Core.UidMap
-  alias Mailstore.Imap.{Args, Command, Session}
+  alias Mailstore.Imap.{Args, Batching, Command, Session}
   alias Mailstore.Imap.Fetch, as: Items
   alias Mailstore.Imap.Session.View
   alias Mailstore.Mailbox
@@ -34,32 +37,44 @@ defmodule Mailstore.Imap.Commands.Fetch do
 
   def handle(cmd, _args, s), do: Command.bad(s, "Invalid arguments for #{cmd}")
 
+  # Batch by batch (Mailstore.Imap.Batching); each batch's responses go out before the
+  # next is read.
   defp fetch(s, uids, items) do
+    uids
+    |> Batching.chunks()
+    |> Enum.reduce({[], s}, fn chunk, {acc, s} -> fetch_batch(s, chunk, items, acc) end)
+  end
+
+  defp fetch_batch(s, uids, items, acc) do
     %{account: account, folder: folder} = s
     structure? = Items.needs_structure?(items)
     msgs = Mailbox.fetch_meta(account.tenant_id, folder.id, uids, structure?)
     {msgs, seen_now, s} = mark_seen(s, msgs, items)
-
-    raws =
-      Mailbox.fetch_raw_many(
-        account.tenant_id,
-        folder.id,
-        raw_uids(items, uids, msgs, structure?)
-      )
-
     {announce, msgs, s} = View.present_flags(s, msgs)
+    acc = Session.emit(s, acc, announce)
+    needs_raw? = raw_needed?(items, structure?)
 
-    out =
-      for m <- msgs, seq = UidMap.seq(s.map, m.uid), seq != nil do
-        items =
-          if MapSet.member?(seen_now, m.uid) and :flags not in items,
-            do: items ++ [:flags],
-            else: items
+    acc =
+      msgs
+      |> Batching.body_groups(needs_raw?)
+      |> Enum.reduce(acc, fn group, acc ->
+        raw_uids = for m <- group, needs_raw?.(m), do: m.uid
+        raws = Mailbox.fetch_raw_many(account.tenant_id, folder.id, raw_uids)
+        Session.emit(s, acc, render(s, group, items, seen_now, raws))
+      end)
 
-        Items.render(seq, items, m, raws[m.uid])
-      end
+    {acc, s}
+  end
 
-    {[announce, out], s}
+  defp render(s, msgs, items, seen_now, raws) do
+    for m <- msgs, seq = UidMap.seq(s.map, m.uid), seq != nil do
+      items =
+        if MapSet.member?(seen_now, m.uid) and :flags not in items,
+          do: items ++ [:flags],
+          else: items
+
+      Items.render(seq, items, m, raws[m.uid])
+    end
   end
 
   # A non-PEEK body fetch in a read-write folder sets \Seen. Returns the rows with
@@ -83,11 +98,11 @@ defmodule Mailstore.Imap.Commands.Fetch do
   end
 
   # Bodies for sections; rows stored before MIME parsing get their tree from the body.
-  defp raw_uids(items, uids, msgs, structure?) do
+  defp raw_needed?(items, structure?) do
     cond do
-      Items.needs_body?(items) -> uids
-      structure? -> for m <- msgs, m.bodystructure == nil, do: m.uid
-      true -> []
+      Items.needs_body?(items) -> fn _m -> true end
+      structure? -> fn m -> m.bodystructure == nil end
+      true -> fn _m -> false end
     end
   end
 end

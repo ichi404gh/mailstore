@@ -38,7 +38,7 @@ defmodule Mailstore.Imap do
   def init(_arg) do
     config = Application.fetch_env!(:mailstore, :imap)
     gate = Supervisor.child_spec({Task, fn -> open_when_ready(config) end}, id: :gate)
-    Supervisor.init([gate], strategy: :one_for_one)
+    Supervisor.init([Mailstore.Imap.LoginGuard, gate], strategy: :one_for_one)
   end
 
   # The listeners open only once the directory is in memory (`Directory.Cache`, 5-9 s at
@@ -79,10 +79,11 @@ defmodule Mailstore.Imap do
       %{
         socket_opts: [port: port] ++ Keyword.get(config, :socket_opts, []),
         num_acceptors: Keyword.get(config, :num_acceptors, 16),
-        max_connections: :infinity
+        max_connections: Keyword.get(config, :max_connections, 50_000)
       },
       Mailstore.Imap.Connection,
       hibernate_after: Keyword.get(config, :hibernate_after, 15_000),
+      login_timeout: Keyword.get(config, :login_timeout, :timer.seconds(60)),
       proxy_protocol: proxy?
     )
   end
