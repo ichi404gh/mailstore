@@ -264,8 +264,11 @@ defmodule Mailstore.Core.Rules.Engine do
   defp vars(headers, to_address) do
     from = Headers.get(headers, "from")
 
+    # The address in the last <...> of the value. Brackets cannot nest, so the pattern
+    # stays linear in the length of the header (`<(.+@.+)>$` backtracked cubically);
+    # possessive quantifiers never give back what they took.
     from_address =
-      case from && Regex.run(~r/<(.+@.+)>$/, from) do
+      case from && Regex.run(~r/<([^<>@]++@[^<>]++)>\s*+$/, from) do
         [_, addr] -> addr
         _ -> from || "no_address_found"
       end

@@ -86,10 +86,15 @@ config :mailstore, :ingest,
   # Where a new consumer group starts. Replays are harmless (idempotent writes).
   offset_reset_policy: :latest,
   offset_commit_interval_seconds: 5,
+  # Records that cannot be stored go there; required in prod (config/runtime.exs).
   dead_letter_topic: nil,
+  # Bigger messages go to the dead-letter topic instead of being parsed.
+  max_message_bytes: 50 * 1024 * 1024,
   # One batch = one transaction per shard. At 1 000 records/s a 200 ms window gives
   # batches of ~100 and a lag of ~0.3 s (bench/README.md, "Очередь входящих").
+  # A batch also ends once its records reach batch_bytes.
   batch_size: 200,
+  batch_bytes: 64 * 1024 * 1024,
   batch_timeout: 200,
   batchers: 2
 

@@ -32,6 +32,8 @@ defmodule Mailstore.Core.Mime do
 
   @max_depth 32
   @max_parts 1000
+  # Line counts are summed per block of this many bytes (see line_index/1).
+  @block 65_536
 
   @typedoc "`[offset, length]` of a byte region of the raw message."
   @type region :: [non_neg_integer]
@@ -47,8 +49,9 @@ defmodule Mailstore.Core.Mime do
 
   @doc ~S"""
   MIME tree of a raw message: the root entity. Never fails. The work is capped at 32
-  levels and 1000 parts: a multipart nested deeper is shown as text/plain, parts past
-  the limit stay inside the last one.
+  levels and 1000 parts in the whole tree: a multipart nested deeper is shown as
+  text/plain, parts past the limit stay inside the last one. Work and memory grow
+  linearly with the size of the message, however its parts are nested.
 
       iex> raw = "Subject: x\r\n\r\nhello"
       iex> tree = Mailstore.Core.Mime.parse(raw)
@@ -59,17 +62,18 @@ defmodule Mailstore.Core.Mime do
   """
   @spec parse(binary) :: entity
   def parse(raw) when is_binary(raw) do
-    {node, _count} = entity(raw, 0, byte_size(raw), {"text", "plain"}, 0, 0)
+    {node, _count} = entity(raw, line_index(raw), 0, byte_size(raw), {"text", "plain"}, 0, 0)
     node
   end
 
   ## Entities
 
   # Parses the entity at raw[start, len). `count` is the number of parts seen so far,
-  # threaded through to cap the work a hostile message can cause.
+  # threaded through to cap the work a hostile message can cause; `ix` is the
+  # message's line_index/1.
   # One `cond` choosing how to treat the body reads better than predicates spread out.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  defp entity(raw, start, len, default_type, depth, count) do
+  defp entity(raw, ix, start, len, default_type, depth, count) do
     hlen = header_length(raw, start, len)
     headers = Headers.parse(binary_part(raw, start, hlen))
     {type, subtype, params} = content_type(Headers.get(headers, "content-type"), default_type)
@@ -97,16 +101,18 @@ defmodule Mailstore.Core.Mime do
 
     cond do
       type == "multipart" and not deep? ->
-        multipart(raw, node, body_start, body_len, depth, count)
+        multipart(raw, ix, node, body_start, body_len, depth, count)
 
       # BODYSTRUCTURE has no multipart without children.
       type == "multipart" ->
-        {opaque(raw, node, body_start, body_len), count}
+        {opaque(raw, ix, node, body_start, body_len), count}
 
       # An encoded message/rfc822 is not a message we can look into; still a leaf.
       type == "message" and subtype == "rfc822" and enc in ["7bit", "8bit", "binary"] and
           not deep? ->
-        {inner, count} = entity(raw, body_start, body_len, {"text", "plain"}, depth + 1, count)
+        {inner, count} =
+          entity(raw, ix, body_start, body_len, {"text", "plain"}, depth + 1, count)
+
         [_, inner_hlen] = inner["h"]
         inner_headers = Headers.parse(binary_part(raw, body_start, inner_hlen))
 
@@ -114,19 +120,19 @@ defmodule Mailstore.Core.Mime do
           node
           |> Map.put("m", inner)
           |> Map.put("env", Headers.envelope(inner_headers))
-          |> Map.put("n", lines(raw, body_start, body_len))
+          |> Map.put("n", lines(raw, ix, body_start, body_len))
 
         {node, count}
 
       type == "text" or (type == "message" and subtype == "rfc822") ->
-        {Map.put(node, "n", lines(raw, body_start, body_len)), count}
+        {Map.put(node, "n", lines(raw, ix, body_start, body_len)), count}
 
       true ->
         {node, count}
     end
   end
 
-  defp multipart(raw, node, body_start, body_len, depth, count) do
+  defp multipart(raw, ix, node, body_start, body_len, depth, count) do
     child_type = if node["s"] == "digest", do: {"message", "rfc822"}, else: {"text", "plain"}
 
     ranges =
@@ -137,24 +143,35 @@ defmodule Mailstore.Core.Mime do
 
     case ranges do
       [] ->
-        {opaque(raw, node, body_start, body_len), count}
+        {opaque(raw, ix, node, body_start, body_len), count}
 
       ranges ->
-        {children, count} =
-          ranges
-          |> cap(max(@max_parts - count, 1))
-          |> Enum.map_reduce(count, fn {s, l}, count ->
-            entity(raw, s, l, child_type, depth + 1, count)
-          end)
-
+        ranges = cap(ranges, max(@max_parts - count, 1))
+        {children, count} = children(raw, ix, ranges, child_type, depth + 1, count, [])
         {Map.put(node, "c", children), count}
     end
   end
 
+  # Children in order. Once the part limit is reached (by the children of an earlier
+  # sibling, say), the remaining siblings become one last part, so the whole tree stays
+  # within the limit and not only each level.
+  defp children(_raw, _ix, [], _type, _depth, count, acc), do: {Enum.reverse(acc), count}
+
+  defp children(raw, ix, [{s, l} | rest], type, depth, count, acc) do
+    if count >= @max_parts and rest != [] do
+      {last_s, last_l} = List.last(rest)
+      {node, count} = entity(raw, ix, s, last_s + last_l - s, type, depth, count)
+      {Enum.reverse([node | acc]), count}
+    else
+      {node, count} = entity(raw, ix, s, l, type, depth, count)
+      children(raw, ix, rest, type, depth, count, [node | acc])
+    end
+  end
+
   # A multipart we cannot split (no boundary, or too deep) is shown as plain text.
-  defp opaque(raw, node, body_start, body_len) do
+  defp opaque(raw, ix, node, body_start, body_len) do
     node = %{node | "t" => "text", "s" => "plain", "p" => [["charset", "us-ascii"]]}
-    Map.put(node, "n", lines(raw, body_start, body_len))
+    Map.put(node, "n", lines(raw, ix, body_start, body_len))
   end
 
   # Past the part limit, the remaining parts stay inside the last one, as in Dovecot:
@@ -270,9 +287,41 @@ defmodule Mailstore.Core.Mime do
   end
 
   # Line count as Dovecot reports it: the number of LFs (a last line without one does
-  # not count).
-  defp lines(_raw, _start, 0), do: 0
-  defp lines(raw, start, len), do: length(:binary.matches(binary_part(raw, start, len), "\n"))
+  # not count). Whole blocks come from the index, only the two ends are counted, so
+  # parts nested in each other do not count the same bytes again at every level.
+  defp lines(raw, ix, start, len) do
+    stop = start + len
+    first = div(start + @block - 1, @block)
+    last = div(stop, @block)
+
+    if last <= first do
+      count_lf(raw, start, len)
+    else
+      count_lf(raw, start, first * @block - start) + elem(ix, last) - elem(ix, first) +
+        count_lf(raw, last * @block, stop - last * @block)
+    end
+  end
+
+  # LFs before each block boundary: element i counts raw[0, i * @block).
+  defp line_index(raw) do
+    blocks = div(byte_size(raw), @block)
+
+    {sums, _} =
+      Enum.map_reduce(0..(blocks - 1)//1, 0, fn i, sum ->
+        sum = sum + count_lf(raw, i * @block, @block)
+        {sum, sum}
+      end)
+
+    List.to_tuple([0 | sums])
+  end
+
+  # LFs in raw[start, len), a block at a time (the list of matches stays small).
+  defp count_lf(_raw, _start, len) when len <= 0, do: 0
+
+  defp count_lf(raw, start, len) when len > @block,
+    do: count_lf(raw, start, @block) + count_lf(raw, start + @block, len - @block)
+
+  defp count_lf(raw, start, len), do: length(:binary.matches(raw, "\n", scope: {start, len}))
 
   ## Header values
 

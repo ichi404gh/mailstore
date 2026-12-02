@@ -9,9 +9,10 @@ defmodule Mailstore.Ingest.Pipeline do
 
   * Processors parse records and do the CPU work in parallel (`Delivery.plan/1`):
     recipient lookup, delivery rules, MIME structure, envelope, zstd. A record that
-    cannot be parsed fails and goes to the dead-letter topic (`handle_failed/2`).
-  * A batch (`batch_size` records or `batch_timeout` ms) is one group commit per shard
-    (`Mailstore.Mailbox.deliver/1`).
+    cannot be parsed, or whose message is over `max_message_bytes` (default 50 MiB),
+    fails and goes to the dead-letter topic (`handle_failed/2`).
+  * A batch (`batch_size` records, `batch_bytes` of records, default 64 MiB, or
+    `batch_timeout` ms) is one group commit per shard (`Mailstore.Mailbox.deliver/1`).
   * Offsets are committed after the batch, periodically (BroadwayKafka). Writing is
     idempotent (delivery key, see `Ingest.Record`), so anything replayed after a crash
     or a rebalance is recognized and not stored twice; offsets can be committed late.
@@ -20,7 +21,14 @@ defmodule Mailstore.Ingest.Pipeline do
     pulling meanwhile. Forwards sent before a database outage are not sent again by
     the retry.
     Any other error is isolated to its message: the batch is retried one message at a
-    time and only the messages that still fail go to the dead-letter topic.
+    time and only the messages that still fail go to the dead-letter topic. So is a
+    batch the database keeps refusing as transient (too big for one transaction, a
+    commit timing out): after 5 attempts it is stored one message at a time.
+  * Retrying one at a time never sends a forward twice: forwards sent for the batch
+    are stored with each message, and a message that cannot be stored still records
+    them, so a replay from the dead-letter topic does not send them again. A forward
+    the transport will never take (too large) is given up and logged; its message is
+    stored all the same.
 
   Emits `[:mailstore, :ingest, :batch]` with counts of what happened to the batch
   (`external`: forwards to external targets, sent or, with outbound off, dropped), its
@@ -34,6 +42,13 @@ defmodule Mailstore.Ingest.Pipeline do
   alias Mailstore.Ingest.{DeadLetter, Record}
   alias Mailstore.Mailbox.Unavailable
   alias Mailstore.Outbound
+
+  # Tests put a module in front of Delivery.forward/1 and store/1 that can fail.
+  @delivery Application.compile_env(:mailstore, [:ingest_delivery], Delivery)
+  @max_message_bytes 50 * 1024 * 1024
+  @batch_bytes 64 * 1024 * 1024
+  # Transient failures of a whole batch before it is stored one message at a time.
+  @batch_attempts 5
 
   @doc """
   Starts the Broadway pipeline. `config` is the ingest config (`Mailstore.Ingest`):
@@ -56,12 +71,30 @@ defmodule Mailstore.Ingest.Pipeline do
       batchers: [
         default: [
           concurrency: Keyword.get(config, :batchers, 2),
-          batch_size: Keyword.get(config, :batch_size, 200),
+          batch_size: batch_size(config),
+          max_demand: Keyword.get(config, :batch_size, 200),
           batch_timeout: Keyword.get(config, :batch_timeout, 200)
         ]
       ],
-      context: %{dead_letter: Keyword.get(config, :dead_letter_topic)}
+      context: %{
+        dead_letter: Keyword.get(config, :dead_letter_topic),
+        max_message_bytes: Keyword.get(config, :max_message_bytes, @max_message_bytes)
+      }
     )
+  end
+
+  # A batch ends at `batch_size` records or once its records reach `batch_bytes`: a
+  # few large messages make a batch of their own instead of one transaction too big
+  # for Postgres.
+  defp batch_size(config) do
+    count = Keyword.get(config, :batch_size, 200)
+    bytes = Keyword.get(config, :batch_bytes, @batch_bytes)
+
+    {{count, 0},
+     fn message, {left, sum} ->
+       sum = sum + byte_size(message.metadata[:raw_value] || "")
+       if left <= 1 or sum >= bytes, do: {:emit, {count, 0}}, else: {:cont, {left - 1, sum}}
+     end}
   end
 
   defp kafka(config) do
@@ -91,8 +124,14 @@ defmodule Mailstore.Ingest.Pipeline do
   end
 
   @impl true
-  def handle_message(_processor, message, _context) do
+  def handle_message(_processor, message, context) do
     case Record.parse(message.data) do
+      {:ok, %{raw: raw}} when byte_size(raw) > context.max_message_bytes ->
+        Message.failed(
+          message,
+          "message too large: #{byte_size(raw)} bytes, limit #{context.max_message_bytes}"
+        )
+
       # The original stays referenced for the dead-letter topic (no copy: same binary).
       {:ok, r} ->
         plan =
@@ -122,12 +161,7 @@ defmodule Mailstore.Ingest.Pipeline do
   def handle_batch(_batcher, messages, _info, _context) do
     started = System.monotonic_time()
 
-    results =
-      try do
-        deliver(messages)
-      rescue
-        e -> one_by_one(messages, e)
-      end
+    results = messages |> Enum.map(& &1.data) |> deliver()
 
     messages =
       Enum.zip_with(messages, results, fn
@@ -167,47 +201,128 @@ defmodule Mailstore.Ingest.Pipeline do
   end
 
   # Forwards, then the group commit; each step waits out outages of what it needs
-  # (nothing is acked meanwhile).
-  defp deliver(messages) do
-    messages
-    |> Enum.map(& &1.data)
-    |> retrying(&Delivery.forward/1)
-    |> retrying(&Delivery.store/1)
+  # (nothing is acked meanwhile). Anything else is looked for one message at a time.
+  defp deliver(plans) do
+    case attempt(fn -> retrying(plans, &@delivery.forward/1) end) do
+      {:ok, forwarded} ->
+        store(forwarded)
+
+      {:error, e} ->
+        Logger.error("ingest: batch failed, retrying one by one: #{Exception.message(e)}")
+        Enum.map(plans, &deliver_one/1)
+    end
   end
 
-  defp retrying(arg, fun, backoff \\ 100) do
+  # The forwards went out: only storing is retried, one message at a time if the
+  # batch fails, each with the forwards already marked sent.
+  defp store([_, _ | _] = plans) do
+    case attempt(fn -> retrying(plans, &@delivery.store/1, @batch_attempts) end) do
+      {:ok, results} ->
+        results
+
+      {:error, e} ->
+        Logger.error("ingest: batch failed, storing one by one: #{Exception.message(e)}")
+        Enum.map(plans, &store_one/1)
+    end
+  end
+
+  defp store(plans), do: Enum.map(plans, &store_one/1)
+
+  defp deliver_one(plan) do
+    case attempt(fn -> retrying([plan], &@delivery.forward/1) end) do
+      {:ok, [plan]} -> store_one(plan)
+      {:error, %Outbound.Error{transient: false}} -> forward_each(plan)
+      {:error, e} -> {:error, {:exception, Exception.message(e)}}
+    end
+  end
+
+  # One of the message's forwards will never go out: send the others, give that one
+  # up, and store the message all the same.
+  defp forward_each({:ok, plan}) do
+    {sent, failed} =
+      Enum.reduce(plan.external, {[], []}, fn f, {sent, failed} ->
+        case forward_alone(plan, f) do
+          {:sent, f} -> {[f | sent], failed}
+          {:given_up, result} -> {sent, [result | failed]}
+        end
+      end)
+
+    case store_one({:ok, %{plan | external: Enum.reverse(sent)}}) do
+      {:ok, results} -> {:ok, results ++ Enum.reverse(failed)}
+      error -> error
+    end
+  rescue
+    e -> {:error, {:exception, Exception.message(e)}}
+  end
+
+  # Raises anything but a permanent outbound error.
+  defp forward_alone(plan, f) do
+    [{:ok, %{external: [f]}}] = retrying([{:ok, %{plan | external: [f]}}], &@delivery.forward/1)
+    {:sent, f}
+  rescue
+    e in Outbound.Error ->
+      if e.transient, do: reraise(e, __STACKTRACE__)
+      Logger.error("ingest: forward to #{f.target} given up: #{Exception.message(e)}")
+      {:given_up, {:failed, plan.account_id, {:forward, f.target, e.reason}}}
+  end
+
+  defp store_one(plan) do
+    case attempt(fn -> retrying([plan], &@delivery.store/1) end) do
+      {:ok, [result]} ->
+        result
+
+      {:error, e} ->
+        keep_marks(plan)
+        {:error, {:exception, Exception.message(e)}}
+    end
+  end
+
+  # The message cannot be stored, but its forwards went out: record them, so that a
+  # replay from the dead-letter topic does not send them again.
+  defp keep_marks({:ok, %{external: external} = plan}) do
+    if Enum.any?(external, &(&1[:sent] && &1.key)), do: store_marks(plan)
+    :ok
+  end
+
+  defp keep_marks(_plan), do: :ok
+
+  defp store_marks(plan) do
+    marks_only = {:ok, %{plan | items: [], discarded: false}}
+
+    case attempt(fn -> retrying([marks_only], &@delivery.store/1) end) do
+      {:ok, _} -> :ok
+      {:error, e} -> Logger.error("ingest: sent forwards not recorded: #{Exception.message(e)}")
+    end
+  end
+
+  defp attempt(fun) do
+    {:ok, fun.()}
+  rescue
+    e -> {:error, e}
+  end
+
+  # Waits out transient failures (with backoff), up to `attempts` tries.
+  defp retrying(arg, fun, attempts \\ :infinity, backoff \\ 100) do
     fun.(arg)
   rescue
     e ->
-      if transient?(e) do
+      if transient?(e) and attempts != 1 do
         Logger.warning(
           "ingest: #{unavailable(e)}, retrying in #{backoff} ms: #{Exception.message(e)}"
         )
 
         Process.sleep(backoff)
-        retrying(arg, fun, min(backoff * 2, 5_000))
+        retrying(arg, fun, countdown(attempts), min(backoff * 2, 5_000))
       else
         reraise e, __STACKTRACE__
       end
   end
 
+  defp countdown(:infinity), do: :infinity
+  defp countdown(n), do: n - 1
+
   defp unavailable(%Outbound.Error{}), do: "outbound unavailable"
   defp unavailable(_), do: "database unavailable"
-
-  # Something in the batch breaks the group commit: find it. Each message alone is
-  # still a transaction of its own, and still idempotent.
-  defp one_by_one(messages, error) do
-    Logger.error("ingest: batch failed, retrying one by one: #{Exception.message(error)}")
-
-    Enum.map(messages, fn message ->
-      try do
-        [result] = deliver([message])
-        result
-      rescue
-        e -> {:error, {:exception, Exception.message(e)}}
-      end
-    end)
-  end
 
   defp transient?(%Outbound.Error{transient: transient}), do: transient
   defp transient?(%DBConnection.ConnectionError{}), do: true

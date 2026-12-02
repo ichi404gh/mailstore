@@ -49,3 +49,6 @@ config :mailstore, :outbound,
   adapter: Mailstore.Outbound.TestAdapter,
   relay: "test-relay",
   topic: "mailstore.outbound"
+
+# Ingest stores through a wrapper that tests can make fail (Mailstore.Ingest.TestDelivery).
+config :mailstore, :ingest_delivery, Mailstore.Ingest.TestDelivery

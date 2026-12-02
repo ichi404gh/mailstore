@@ -40,27 +40,44 @@ defmodule Mailstore.Outbound.Kafka do
     relay = Keyword.get(config, :relay) || raise ArgumentError, "outbound :relay is not set"
     max = Keyword.get(config, :max_record_bytes, 16 * 1024 * 1024)
     now = DateTime.utc_now()
-    records = Enum.map(forwards, &{relay, &1 |> Record.build(relay, now) |> Jason.encode!()})
 
-    case Enum.find(records, fn {_, value} -> byte_size(value) > max end) do
-      nil ->
-        config |> publish(records) |> permanent_if_too_large()
-
-      {_, value} ->
-        {:error,
-         %Error{
-           message: "a forward is #{byte_size(value)} bytes as a record, over #{max}",
-           reason: :message_too_large,
-           transient: false
-         }}
+    with {:ok, records} <- records(forwards, relay, now, max) do
+      config |> publish(records) |> permanent_if_too_large()
     end
   end
+
+  # All records or the first that cannot be one; nothing is sent then.
+  defp records(forwards, relay, now, max) do
+    forwards
+    |> Enum.reduce_while({:ok, []}, fn f, {:ok, acc} ->
+      case f |> Record.build(relay, now) |> Jason.encode() do
+        {:ok, value} when byte_size(value) <= max ->
+          {:cont, {:ok, [{relay, value} | acc]}}
+
+        {:ok, value} ->
+          {:halt,
+           permanent(
+             :message_too_large,
+             "a forward is #{byte_size(value)} bytes as a record, over #{max}"
+           )}
+
+        {:error, e} ->
+          {:halt, permanent(:encode, "a forward cannot be encoded: #{Exception.message(e)}")}
+      end
+    end)
+    |> reversed()
+  end
+
+  defp reversed({:ok, records}), do: {:ok, Enum.reverse(records)}
+  defp reversed(error), do: error
+
+  defp permanent(reason, message),
+    do: {:error, %Error{message: message, reason: reason, transient: false}}
 
   # The broker refusing the size will refuse it on every retry.
   defp permanent_if_too_large({:error, reason})
        when reason in [:message_too_large, :record_list_too_large] do
-    {:error,
-     %Error{message: "rejected by the topic: #{reason}", reason: reason, transient: false}}
+    permanent(reason, "rejected by the topic: #{reason}")
   end
 
   defp permanent_if_too_large(result), do: result

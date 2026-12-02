@@ -133,7 +133,8 @@ defmodule Mailstore.Core.Mime.Params do
     raw = Enum.join(parts)
 
     case to_utf8(charset, raw, first_ext?) do
-      {:ok, text} -> [name, text]
+      # %00 decodes to NUL, which Postgres refuses in text and jsonb.
+      {:ok, text} -> [name, String.replace(text, <<0>>, "")]
       :error -> [name <> "*", Enum.map_join(segs, &elem(&1, 2))]
     end
   end

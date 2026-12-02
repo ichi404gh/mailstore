@@ -7,7 +7,9 @@ defmodule Mailstore.Outbound.Kafka.Record do
 
     * `message_id` - the Message-ID of the message (part of the relay sender's dedup
       key), else one made from the forward key;
-    * `original_sender_email` - the `From` address; `subject` - decoded;
+    * `original_sender_email` - the `From` address; `subject` - decoded, and valid
+      UTF-8 whatever its charset (bytes RFC 2047 leaves undecoded, e.g. windows-1251
+      or koi8-r, are read as Latin-1), so the record always encodes as JSON;
     * `message_received_header` - the topmost `Received:`;
     * `message_headers`, `message_new_headers` - `"{}"`, `email_body` - `""`: the
       body is not copied a second time;
@@ -48,7 +50,7 @@ defmodule Mailstore.Outbound.Kafka.Record do
       server_name: relay,
       is_sent: false,
       ts: DateTime.to_iso8601(now),
-      subject: MimeText.decode_header(header.("subject") || ""),
+      subject: utf8(MimeText.decode_header(header.("subject") || "")),
       message_received_header: header.("received") || "",
       email_html: nil,
       message_headers: "{}",
@@ -66,4 +68,7 @@ defmodule Mailstore.Outbound.Kafka.Record do
       forwarded_for: f.rcpt
     }
   end
+
+  defp utf8(text),
+    do: if(String.valid?(text), do: text, else: :unicode.characters_to_binary(text, :latin1))
 end

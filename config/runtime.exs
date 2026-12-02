@@ -83,6 +83,11 @@ if hosts = System.get_env("MAILSTORE_KAFKA_HOSTS") do
       )
     )
 
+  # Without a dead-letter topic a record that cannot be stored is acked and lost.
+  if config_env() == :prod and ingest[:dead_letter_topic] in [nil, ""] do
+    raise "MAILSTORE_KAFKA_DEAD_LETTER must be set when ingest is on in prod"
+  end
+
   config :mailstore, :ingest, ingest
 end
 
