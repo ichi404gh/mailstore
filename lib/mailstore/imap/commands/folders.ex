@@ -93,6 +93,9 @@ defmodule Mailstore.Imap.Commands.Folders do
   defp failure({:error, :into_itself}, s),
     do: Command.no(s, "[CANNOT] Cannot move a folder into itself")
 
+  defp failure({:error, :too_many_folders}, s), do: Command.no(s, "[LIMIT] Too many folders")
+  defp failure({:error, :too_deep}, s), do: Command.no(s, "[LIMIT] Folder nested too deep")
+
   defp failure(:error, s), do: Command.bad(s, "Invalid arguments")
   defp failure({:error, _}, s), do: Command.no(s, "[SERVERBUG] Folder operation failed")
 end

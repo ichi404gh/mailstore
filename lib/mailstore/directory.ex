@@ -131,6 +131,18 @@ defmodule Mailstore.Directory do
     if Cache.loaded?(), do: Cache.account(id), else: Repo.get(Account, id)
   end
 
+  @doc """
+  The account's quota in bytes (`quota_bytes`), as the directory has it now; nil for
+  none (the default) or an unknown account.
+  """
+  @spec quota(integer) :: non_neg_integer | nil
+  def quota(account_id) do
+    case get_account(account_id) do
+      %{quota_bytes: quota} -> quota
+      nil -> nil
+    end
+  end
+
   @doc "Hash a password the way accounts store it; `iterations` overrides the configured cost."
   @spec hash_password(String.t(), pos_integer | nil) :: String.t()
   defdelegate hash_password(password, iterations \\ nil), to: Password, as: :hash

@@ -226,6 +226,11 @@ defmodule Mailstore.Shards.Registry do
   @moduledoc """
   Starts a repo per shard listed in the directory and maps shard id -> repo module (in
   ETS, read by any process). Internal to `Mailstore.Shards`.
+
+  Shard urls carry passwords, so the state keeps only a digest of each (to see which
+  changed), and a repo that fails to start is logged by the kind of error only (Ecto's
+  messages quote the url, parsed or not) and retried on the next reload, instead of
+  crashing the registry with the url in its report.
   """
   use GenServer
   require Logger
@@ -302,7 +307,7 @@ defmodule Mailstore.Shards.Registry do
     listed = MapSet.new(rows, & &1.id)
 
     st =
-      Enum.reduce(st, st, fn {id, _url}, st ->
+      Enum.reduce(st, st, fn {id, _digest}, st ->
         if MapSet.member?(listed, id) do
           st
         else
@@ -312,22 +317,41 @@ defmodule Mailstore.Shards.Registry do
         end
       end)
 
-    Enum.reduce(rows, st, fn
-      %{id: id, url: url} = row, st ->
-        if st[id] == url do
-          st
-        else
-          repo = module(id)
-          :ok = stop_repo(repo)
-
-          {:ok, _} =
-            DynamicSupervisor.start_child(@supervisor, {repo, Shards.repo_config(row)})
-
-          :ets.insert(@table, {id, repo})
-          Map.put(st, id, url)
-        end
+    Enum.reduce(rows, st, fn %{id: id, url: url} = row, st ->
+      digest = :crypto.hash(:sha256, url)
+      if st[id] == digest, do: st, else: start_repo(st, id, digest, row)
     end)
   end
+
+  defp start_repo(st, id, digest, row) do
+    repo = module(id)
+    :ok = stop_repo(repo)
+
+    case start_child(repo, row) do
+      :ok ->
+        :ets.insert(@table, {id, repo})
+        Map.put(st, id, digest)
+
+      {:error, reason} ->
+        Logger.error("shards: repo of shard #{id} not started (#{reason}), check its url")
+        :ets.delete(@table, id)
+        Map.delete(st, id)
+    end
+  end
+
+  defp start_child(repo, row) do
+    case DynamicSupervisor.start_child(@supervisor, {repo, Shards.repo_config(row)}) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, kind(reason)}
+    end
+  rescue
+    e -> {:error, kind(e)}
+  end
+
+  defp kind({reason, _stacktrace}), do: kind(reason)
+  defp kind(%{__exception__: true, __struct__: module}), do: inspect(module)
+  defp kind(reason) when is_atom(reason), do: inspect(reason)
+  defp kind(_reason), do: "error"
 
   defp stop_repo(repo) do
     case Process.whereis(repo) do

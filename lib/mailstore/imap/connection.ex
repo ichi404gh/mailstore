@@ -82,6 +82,31 @@ defmodule Mailstore.Imap.Connection do
   @impl true
   def init(_), do: {:stop, :use_start_link}
 
+  # Crash reports and :sys.get_status/1 show the state and the last message: keep
+  # client bytes (a LOGIN with its password, mail) out of them.
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.replace_lazy(:state, &redact_state/1)
+    |> Map.replace_lazy(:message, &redact_message/1)
+  end
+
+  defp redact_state(%{buffer: buffer} = st) do
+    %{
+      st
+      | buffer: {:bytes, byte_size(buffer)},
+        session: Session.summary(st.session),
+        framing: :redacted
+    }
+  end
+
+  defp redact_state(st), do: st
+
+  defp redact_message({tag, socket, data}) when is_binary(data),
+    do: {tag, socket, {:bytes, byte_size(data)}}
+
+  defp redact_message(message), do: message
+
   @impl true
   def handle_info({tag, _socket, data}, %{tags: {tag, _, _, _}} = st) do
     st = refresh_autologout(%{st | buffer: st.buffer <> data})

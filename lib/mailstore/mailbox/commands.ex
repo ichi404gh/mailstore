@@ -24,7 +24,7 @@ defmodule Mailstore.Mailbox.Commands do
   alias Mailstore.Mailbox.{Cold, Retention}
   alias Mailstore.Mailbox.Schemas.{Message, MessageBody}
 
-  @counters "uidnext, highest_modseq, messages_count, unseen_count"
+  @counters "uidnext, highest_modseq, messages_count, unseen_count, bytes"
   @move_lock 7001
 
   @typedoc "Outcome of one `deliver/3` item, in item order."
@@ -58,6 +58,7 @@ defmodule Mailstore.Mailbox.Commands do
     stored_at = Keyword.get(opts, :stored_at, DateTime.utc_now())
     n = length(msgs)
     unseen = Enum.count(msgs, &(not Flags.seen?(&1.flags_mask)))
+    bytes = Enum.sum_by(msgs, & &1.size)
 
     row =
       repo.query!(
@@ -65,11 +66,11 @@ defmodule Mailstore.Mailbox.Commands do
         UPDATE folders
         SET uidnext = uidnext + $2, highest_modseq = highest_modseq + $2,
             messages_count = messages_count + $2, unseen_count = unseen_count + $3,
-            updated_at = now()
+            bytes = bytes + $4, updated_at = now()
         WHERE id = $1 AND NOT fenced
         RETURNING #{@counters}
         """,
-        [folder_id, n, unseen]
+        [folder_id, n, unseen, bytes]
       )
       |> one_unfenced!()
 
@@ -268,13 +269,14 @@ defmodule Mailstore.Mailbox.Commands do
   defp bump_folders(_repo, by_folder) when map_size(by_folder) == 0, do: %{}
 
   defp bump_folders(repo, by_folder) do
-    {ids, ns, unseen} =
+    {ids, ns, unseen, bytes} =
       by_folder
       |> Enum.map(fn {id, group} ->
         {id, length(group),
-         Enum.count(group, fn {item, _i} -> not Flags.seen?(item.msg.flags_mask) end)}
+         Enum.count(group, fn {item, _i} -> not Flags.seen?(item.msg.flags_mask) end),
+         Enum.sum_by(group, fn {item, _i} -> item.msg.size end)}
       end)
-      |> unzip3()
+      |> unzip4()
 
     %{rows: rows} =
       repo.query!(
@@ -282,24 +284,24 @@ defmodule Mailstore.Mailbox.Commands do
         UPDATE folders f
         SET uidnext = f.uidnext + v.n, highest_modseq = f.highest_modseq + v.n,
             messages_count = f.messages_count + v.n, unseen_count = f.unseen_count + v.unseen,
-            updated_at = now()
-        FROM unnest($1::bigint[], $2::int[], $3::int[]) AS v(id, n, unseen)
+            bytes = f.bytes + v.size, updated_at = now()
+        FROM unnest($1::bigint[], $2::int[], $3::int[], $4::bigint[]) AS v(id, n, unseen, size)
         WHERE f.id = v.id
         RETURNING f.id, #{@counters}
         """,
-        [ids, ns, unseen]
+        [ids, ns, unseen, bytes]
       )
 
     Map.new(rows, fn [id | counters] -> {id, counters(counters)} end)
   end
 
-  defp unzip3(triples) do
-    {a, b, c} =
-      Enum.reduce(triples, {[], [], []}, fn {x, y, z}, {a, b, c} ->
-        {[x | a], [y | b], [z | c]}
+  defp unzip4(tuples) do
+    {a, b, c, d} =
+      Enum.reduce(tuples, {[], [], [], []}, fn {w, x, y, z}, {a, b, c, d} ->
+        {[w | a], [x | b], [y | c], [z | d]}
       end)
 
-    {Enum.reverse(a), Enum.reverse(b), Enum.reverse(c)}
+    {Enum.reverse(a), Enum.reverse(b), Enum.reverse(c), Enum.reverse(d)}
   end
 
   defp rows(m, tenant_id, folder_id, uid, modseq, stored_at) do
@@ -444,7 +446,7 @@ defmodule Mailstore.Mailbox.Commands do
         WITH del AS (
           DELETE FROM messages
           WHERE folder_id = $1 AND (flags & #{Flags.deleted()}) <> 0 #{uid_filter}
-          RETURNING uid, stored_at, retention, flags
+          RETURNING uid, stored_at, retention, flags, size
         ), delb AS (
           DELETE FROM message_bodies b USING del
           WHERE b.folder_id = $1 AND b.uid = del.uid AND b.stored_at = del.stored_at
@@ -462,7 +464,7 @@ defmodule Mailstore.Mailbox.Commands do
           ON CONFLICT (folder_id, uid) DO UPDATE SET modseq = EXCLUDED.modseq
           RETURNING 1
         )
-        SELECT uid, flags FROM del ORDER BY uid
+        SELECT uid, flags, size FROM del ORDER BY uid
         """,
         [folder_id, modseq | params]
       )
@@ -471,14 +473,16 @@ defmodule Mailstore.Mailbox.Commands do
       {[], nil, nil}
     else
       n = length(rows)
-      unseen = Enum.count(rows, fn [_uid, flags] -> unseen_bit(flags) == 1 end)
+      unseen = Enum.count(rows, fn [_uid, flags, _size] -> unseen_bit(flags) == 1 end)
+      bytes = Enum.sum_by(rows, fn [_uid, _flags, size] -> size end)
 
       counters =
         update_counters(
           repo,
           folder_id,
-          "highest_modseq = $2, messages_count = messages_count - $3, unseen_count = unseen_count - $4",
-          [modseq, n, unseen]
+          "highest_modseq = $2, messages_count = messages_count - $3, " <>
+            "unseen_count = unseen_count - $4, bytes = GREATEST(bytes - $5, 0)",
+          [modseq, n, unseen, bytes]
         )
 
       {Enum.map(rows, &hd/1), modseq, counters}
@@ -488,7 +492,9 @@ defmodule Mailstore.Mailbox.Commands do
   @doc """
   COPY within one tenant, server-side (bodies never leave the database).
   Returns {[{src_uid, dst_uid}], dst_counters}, or `{[], nil}` when none of `uids`
-  exists. Option: `:stored_at` (default now).
+  exists. Options: `:stored_at` (default now); `:max_bytes`, the most the copies may
+  add (what is left of a quota): if they are more, the transaction is rolled back with
+  `:over_quota`.
   """
   @spec copy(module, integer, [pos_integer], integer, keyword) ::
           {[{pos_integer, pos_integer}, ...], State.counters()} | {[], nil}
@@ -497,16 +503,20 @@ defmodule Mailstore.Mailbox.Commands do
 
     %{rows: src} =
       repo.query!(
-        "SELECT uid, flags FROM messages WHERE folder_id = $1 AND uid = ANY($2) ORDER BY uid",
+        "SELECT uid, flags, size FROM messages WHERE folder_id = $1 AND uid = ANY($2) ORDER BY uid",
         [src_folder_id, uids]
       )
+
+    bytes = Enum.sum_by(src, fn [_uid, _flags, size] -> size end)
+    max_bytes = Keyword.get(opts, :max_bytes)
+    if max_bytes != nil and bytes > max_bytes, do: repo.rollback(:over_quota)
 
     if src == [] do
       {[], nil}
     else
       src_uids = Enum.map(src, &hd/1)
       k = length(src_uids)
-      unseen = Enum.count(src, fn [_uid, flags] -> unseen_bit(flags) == 1 end)
+      unseen = Enum.count(src, fn [_uid, flags, _size] -> unseen_bit(flags) == 1 end)
 
       row =
         repo.query!(
@@ -514,11 +524,11 @@ defmodule Mailstore.Mailbox.Commands do
           UPDATE folders
           SET uidnext = uidnext + $2, highest_modseq = highest_modseq + $2,
               messages_count = messages_count + $2, unseen_count = unseen_count + $3,
-              updated_at = now()
+              bytes = bytes + $4, updated_at = now()
           WHERE id = $1 AND NOT fenced
           RETURNING #{@counters}
           """,
-          [dst_folder_id, k, unseen]
+          [dst_folder_id, k, unseen, bytes]
         )
         |> one_unfenced!()
 
@@ -716,12 +726,13 @@ defmodule Mailstore.Mailbox.Commands do
     counters(row)
   end
 
-  defp counters([uidnext, highest_modseq, messages_count, unseen_count]) do
+  defp counters([uidnext, highest_modseq, messages_count, unseen_count, bytes]) do
     %{
       uidnext: uidnext,
       highest_modseq: highest_modseq,
       messages_count: messages_count,
-      unseen_count: unseen_count
+      unseen_count: unseen_count,
+      bytes: bytes
     }
   end
 

@@ -9,7 +9,7 @@ defmodule Mailstore.Mailbox.Partitions do
   1. `DETACH PARTITION ... CONCURRENTLY` (a detach left pending by a crash is
      finalized). From here no query sees the week, and nothing can change it.
   2. One transaction replaces the detached table by its per-folder totals
-     (`retention_pending_<name>`): messages and unseen per folder.
+     (`retention_pending_<name>`): messages, unseen and bytes per folder.
   3. Folder counters are reduced in chunks of folders, each chunk in its own short
      transaction that also deletes its rows from the totals, in folder id order like
      every writer (no deadlocks, no folder locked for long). HIGHESTMODSEQ goes up.
@@ -220,7 +220,8 @@ defmodule Mailstore.Mailbox.Partitions do
             repo.transaction(fn ->
               repo.query!("""
               CREATE TABLE #{pending} AS
-              SELECT folder_id, count(*) AS n, count(*) FILTER (WHERE (flags & 1) = 0) AS unseen
+              SELECT folder_id, count(*) AS n, count(*) FILTER (WHERE (flags & 1) = 0) AS unseen,
+                sum(size) AS bytes
               FROM #{name} GROUP BY folder_id
               """)
 
@@ -268,12 +269,12 @@ defmodule Mailstore.Mailbox.Partitions do
             """
             DELETE FROM #{pending}
             WHERE folder_id IN (SELECT folder_id FROM #{pending} ORDER BY folder_id LIMIT $1)
-            RETURNING folder_id, n, unseen
+            RETURNING folder_id, n, unseen, bytes
             """,
             [@chunk]
           )
 
-        [ids, ns, unseen] = columns(rows, 3)
+        [ids, ns, unseen, bytes] = columns(rows, 4)
 
         # Lock in id order, like every writer of folders (Mailbox.Commands).
         repo.query!("SELECT id FROM folders WHERE id = ANY($1) ORDER BY id FOR UPDATE", [ids])
@@ -284,12 +285,14 @@ defmodule Mailstore.Mailbox.Partitions do
             UPDATE folders f
             SET messages_count = GREATEST(f.messages_count - c.n, 0),
                 unseen_count = GREATEST(f.unseen_count - c.unseen, 0),
+                bytes = GREATEST(f.bytes - c.bytes, 0),
                 highest_modseq = f.highest_modseq + 1, updated_at = now()
-            FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) AS c(id, n, unseen)
+            FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
+              AS c(id, n, unseen, bytes)
             WHERE f.id = c.id
             RETURNING f.account_id
             """,
-            [ids, ns, unseen]
+            [ids, ns, unseen, bytes]
           )
 
         {length(rows), accounts |> List.flatten() |> Enum.uniq()}

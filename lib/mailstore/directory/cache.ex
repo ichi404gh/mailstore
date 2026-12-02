@@ -5,7 +5,8 @@ defmodule Mailstore.Directory.Cache do
   ~5 s, lookup ~10 us (see bench/README.md for memory).
 
   Tables (public, read-concurrent; this process owns and refreshes them):
-    * accounts:    id -> %{id, tenant_id, domain_id, address, password_hash, status, kind}
+    * accounts:    id -> %{id, tenant_id, domain_id, address, password_hash, status, kind,
+                   quota_bytes}
     * addresses:   address -> id
     * forwardings: {source_account_id, forwarding_id} -> forwarding map (ordered_set,
       so all rules of one account are a prefix range)
@@ -45,7 +46,8 @@ defmodule Mailstore.Directory.Cache do
           address: String.t(),
           password_hash: String.t() | nil,
           status: String.t(),
-          kind: String.t()
+          kind: String.t(),
+          quota_bytes: non_neg_integer | nil
         }
 
   @typedoc "A forwarding rule as the cache keeps it (the fields of `Forwarding.t()`)."
@@ -416,7 +418,17 @@ defmodule Mailstore.Directory.Cache do
   # Only what lookups need: no Ecto metadata, associations or timestamps (a DateTime is
   # ~10 fields and almost doubled the per-account size).
   defp compact(%Account{} = a),
-    do: Map.take(a, [:id, :tenant_id, :domain_id, :address, :password_hash, :status, :kind])
+    do:
+      Map.take(a, [
+        :id,
+        :tenant_id,
+        :domain_id,
+        :address,
+        :password_hash,
+        :status,
+        :kind,
+        :quota_bytes
+      ])
 
   defp compact(%Forwarding{} = f),
     do:

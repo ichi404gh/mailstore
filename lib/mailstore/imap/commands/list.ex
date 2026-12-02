@@ -34,12 +34,13 @@ defmodule Mailstore.Imap.Commands.List do
   defp list(s, pattern) do
     regex = pattern_regex(pattern)
     folders = Mailbox.list_folders(s.account.tenant_id, s.account.id)
-    names = Enum.map(folders, & &1.name)
+    # Every name that has a folder below it: one pass, not one per folder.
+    parents =
+      MapSet.new(folders, & &1.name) |> Enum.flat_map(&FolderName.parents/1) |> MapSet.new()
 
     for f <- folders,
         Regex.match?(regex, f.name) or (f.name == "INBOX" and Regex.match?(regex, "inbox")) do
-      children? = Enum.any?(names, &String.starts_with?(&1, f.name <> "/"))
-      children = if children?, do: "\\HasChildren", else: "\\HasNoChildren"
+      children = if f.name in parents, do: "\\HasChildren", else: "\\HasNoChildren"
       attrs = Enum.reject([children, f.special_use], &is_nil/1)
       ["* LIST (", Enum.join(attrs, " "), ~s{) "/" }, Format.string(f.name), "\r\n"]
     end
@@ -50,7 +51,7 @@ defmodule Mailstore.Imap.Commands.List do
   defp lsub(s, pattern) do
     regex = pattern_regex(pattern)
     folders = Mailbox.list_folders(s.account.tenant_id, s.account.id)
-    subscribed = for f <- folders, f.subscribed, do: f.name
+    subscribed = MapSet.new(for f <- folders, f.subscribed, do: f.name)
 
     candidates =
       if String.contains?(pattern, "*"),

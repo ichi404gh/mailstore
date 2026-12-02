@@ -148,9 +148,13 @@ defmodule Mailstore.Mailbox do
           {:ok, UidMap.t()} | {:error, :no_such_folder | AccountServer.call_error()}
   defdelegate unseen(account_id, folder), to: AccountServer
 
-  @doc "Append `Mailstore.Core.NewMessage`s (at least one). Returns {:ok, uids}."
+  @doc """
+  Append `Mailstore.Core.NewMessage`s (at least one). Returns {:ok, uids}. Options:
+  `:stored_at`, `:quota` (bytes, nil: none; `{:error, :over_quota}` beyond it).
+  """
   @spec append(integer, String.t(), [NewMessage.t(), ...], keyword) ::
-          {:ok, [pos_integer]} | {:error, :no_such_folder | AccountServer.call_error()}
+          {:ok, [pos_integer]}
+          | {:error, :no_such_folder | :over_quota | AccountServer.call_error()}
   defdelegate append(account_id, folder, msgs, opts \\ []), to: AccountServer
 
   @doc """
@@ -266,9 +270,18 @@ defmodule Mailstore.Mailbox do
           {:ok, [pos_integer]} | {:error, :no_such_folder | AccountServer.call_error()}
   defdelegate expunge(account_id, folder, uids \\ :all), to: AccountServer
 
-  @doc "CREATE with missing parents: :ok | {:error, :invalid_name | :already_exists}."
+  @doc """
+  CREATE with missing parents: :ok | {:error, :invalid_name | :already_exists |
+  :too_many_folders | :too_deep}.
+  """
   @spec create_folder(integer, String.t()) ::
-          :ok | {:error, :invalid_name | :already_exists | AccountServer.call_error()}
+          :ok
+          | {:error,
+             :invalid_name
+             | :already_exists
+             | :too_many_folders
+             | :too_deep
+             | AccountServer.call_error()}
   defdelegate create_folder(account_id, name), to: AccountServer
 
   @doc "DELETE: :ok | {:error, :no_such_folder | :inbox | :has_children}."
@@ -290,14 +303,19 @@ defmodule Mailstore.Mailbox do
              | :inbox
              | :invalid_name
              | :into_itself
+             | :too_many_folders
+             | :too_deep
              | AccountServer.call_error()}
   defdelegate rename_folder(account_id, old, new), to: AccountServer
 
-  @doc "COPY: {:ok, %{uidvalidity, mapping: [{src_uid, dst_uid}]}} (for COPYUID)."
-  @spec copy(integer, String.t(), [pos_integer], String.t()) ::
+  @doc """
+  COPY: {:ok, %{uidvalidity, mapping: [{src_uid, dst_uid}]}} (for COPYUID). Option
+  `:quota` (bytes, nil: none): `{:error, :over_quota}` if the copies exceed it.
+  """
+  @spec copy(integer, String.t(), [pos_integer], String.t(), keyword) ::
           {:ok, AccountServer.copy_result()}
-          | {:error, :no_such_folder | AccountServer.call_error()}
-  defdelegate copy(account_id, from, uids, to), to: AccountServer
+          | {:error, :no_such_folder | :over_quota | AccountServer.call_error()}
+  defdelegate copy(account_id, from, uids, to, opts \\ []), to: AccountServer
 
   @doc "MOVE: like `copy/4`, and the originals are expunged in the same transaction."
   @spec move(integer, String.t(), [pos_integer], String.t()) ::

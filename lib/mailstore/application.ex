@@ -7,6 +7,7 @@ defmodule Mailstore.Application do
 
   @impl true
   def start(_type, _args) do
+    :ok = disable_crash_dump(Application.get_env(:mailstore, :crash_dump, true))
     # A bad retention configuration stops the start, not the first delivery.
     _config = Retention.load!()
 
@@ -39,4 +40,15 @@ defmodule Mailstore.Application do
     _drained = if Process.whereis(Mailstore.Imap), do: Mailstore.Imap.drain()
     state
   end
+
+  # The VM reads ERL_CRASH_DUMP_SECONDS when it crashes, so setting it here works however
+  # the node was started; 0 means no dump at all. An explicit setting wins.
+  defp disable_crash_dump(false) do
+    if System.get_env("ERL_CRASH_DUMP_SECONDS") == nil,
+      do: System.put_env("ERL_CRASH_DUMP_SECONDS", "0")
+
+    :ok
+  end
+
+  defp disable_crash_dump(_), do: :ok
 end

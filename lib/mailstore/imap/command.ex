@@ -40,4 +40,18 @@ defmodule Mailstore.Imap.Command do
   @doc "Tagged BAD: the command or its arguments are invalid."
   @spec bad(Session.t(), iodata) :: result
   def bad(session, text), do: {[], {:bad, text}, session}
+
+  @doc """
+  `NO [OVERQUOTA]` (RFC 5530) for an APPEND or COPY over the account's quota, counted
+  as `[:mailstore, :imap, :over_quota]`.
+  """
+  @spec over_quota(Session.t(), String.t()) :: result
+  def over_quota(session, command) do
+    :telemetry.execute([:mailstore, :imap, :over_quota], %{count: 1}, %{
+      account_id: session.account.id,
+      command: command
+    })
+
+    no(session, "[OVERQUOTA] Quota exceeded")
+  end
 end

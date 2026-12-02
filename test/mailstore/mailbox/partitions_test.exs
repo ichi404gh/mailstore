@@ -119,6 +119,12 @@ defmodule Mailstore.Mailbox.PartitionsTest do
 
     {:ok, now} = Mailbox.status(a.id, "INBOX")
     assert now.messages_count == 3 and now.unseen_count == 2
+
+    # Bytes follow the messages that are left.
+    [[left]] =
+      repo.query!("SELECT sum(size) FROM messages WHERE folder_id = $1", [before.id]).rows
+
+    assert now.bytes == left and now.bytes < before.bytes
     assert now.highest_modseq > before.highest_modseq
 
     # The selected session learns that UIDs 1..3 went.

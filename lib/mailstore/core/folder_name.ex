@@ -70,6 +70,15 @@ defmodule Mailstore.Core.FolderName do
   def within?(name, parent), do: name == parent or String.starts_with?(name, parent <> @sep)
 
   @doc """
+  Levels of a name: 1 for a top-level folder.
+
+      iex> Mailstore.Core.FolderName.depth("Archive/2026/Q4")
+      3
+  """
+  @spec depth(String.t()) :: pos_integer
+  def depth(name), do: length(:binary.matches(name, @sep)) + 1
+
+  @doc """
   Name after moving `parent` (and so `name` inside it) to `new_parent`: RENAME of a
   folder with children. `name` must be `within?/2` `parent`.
   """

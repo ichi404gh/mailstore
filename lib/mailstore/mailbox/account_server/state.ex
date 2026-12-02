@@ -22,7 +22,8 @@ defmodule Mailstore.Mailbox.AccountServer.State do
           highest_modseq: non_neg_integer,
           retained_from_uid: pos_integer | nil,
           messages_count: non_neg_integer,
-          unseen_count: non_neg_integer
+          unseen_count: non_neg_integer,
+          bytes: non_neg_integer
         }
 
   @typedoc "Folder counters returned by `Mailstore.Mailbox.Commands` writes."
@@ -30,7 +31,8 @@ defmodule Mailstore.Mailbox.AccountServer.State do
           uidnext: pos_integer,
           highest_modseq: non_neg_integer,
           messages_count: non_neg_integer,
-          unseen_count: non_neg_integer
+          unseen_count: non_neg_integer,
+          bytes: non_neg_integer
         }
 
   @typedoc "A subscribed session: the folder it has selected, its monitor, read-write?"
@@ -75,7 +77,8 @@ defmodule Mailstore.Mailbox.AccountServer.State do
     :highest_modseq,
     :retained_from_uid,
     :messages_count,
-    :unseen_count
+    :unseen_count,
+    :bytes
   ]
 
   @doc "State of a freshly started actor, with the account's folders loaded."
@@ -122,6 +125,13 @@ defmodule Mailstore.Mailbox.AccountServer.State do
   @spec folder_by_id(t, integer) :: {String.t(), folder} | nil
   def folder_by_id(st, folder_id),
     do: Enum.find(st.folders, fn {_name, f} -> f.id == folder_id end)
+
+  @doc """
+  Bytes of all the account's messages (the quota usage), from the folder counters:
+  every write the actor makes updates them, deliveries notify it, expiry reloads them.
+  """
+  @spec usage(t) :: non_neg_integer
+  def usage(st), do: Enum.sum_by(Map.values(st.folders), & &1.bytes)
 
   @doc "Is there a folder inside `name`?"
   @spec has_children?(t, String.t()) :: boolean

@@ -145,6 +145,21 @@ defmodule Mailstore.Imap.Session do
   def authenticated?(%__MODULE__{state: state}), do: state in [:authenticated, :selected]
 
   @doc """
+  What crash reports show of a session: its state, account, folder and client, not the
+  UID map, pending updates or anything the client sent.
+  """
+  @spec summary(t) :: map
+  def summary(%__MODULE__{} = s) do
+    %{
+      state: s.state,
+      account: s.account && s.account.address,
+      folder: s.folder && s.folder.name,
+      messages: UidMap.size(s.map),
+      client: s.client
+    }
+  end
+
+  @doc """
   Output produced while a command runs, e.g. one batch of FETCH responses: sent at once
   through the session's writer (and `acc` returned as is), or appended to `acc`.
   """

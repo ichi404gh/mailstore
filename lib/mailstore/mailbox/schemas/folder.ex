@@ -1,7 +1,7 @@
 defmodule Mailstore.Mailbox.Schemas.Folder do
   @moduledoc """
   A folder of an account (`folders`): its name, UID and MODSEQ counters, message
-  counts, \\Recent position, subscription, and the `fenced` mark of a tenant moved
+  counts and bytes, \\Recent position, subscription, and the `fenced` mark of a tenant moved
   away (`Mailstore.Mailbox.Commands`).
   """
   use Mailstore.Schema
@@ -20,6 +20,7 @@ defmodule Mailstore.Mailbox.Schemas.Folder do
           retained_from_uid: pos_integer,
           messages_count: non_neg_integer,
           unseen_count: non_neg_integer,
+          bytes: non_neg_integer,
           subscribed: boolean,
           fenced: boolean,
           inserted_at: DateTime.t() | nil,
@@ -38,6 +39,7 @@ defmodule Mailstore.Mailbox.Schemas.Folder do
     field :retained_from_uid, :integer, default: 1
     field :messages_count, :integer, default: 0
     field :unseen_count, :integer, default: 0
+    field :bytes, :integer, default: 0
     field :subscribed, :boolean, default: true
     field :fenced, :boolean, default: false
     timestamps()

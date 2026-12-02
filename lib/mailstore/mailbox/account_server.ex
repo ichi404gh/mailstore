@@ -67,6 +67,9 @@ defmodule Mailstore.Mailbox.AccountServer do
   @registry Mailstore.Mailbox.Registry
   @supervisor Mailstore.Mailbox.AccountSupervisor
   @call_timeout 15_000
+  # Folder limits per account (config :folder_limits): CREATE and RENAME stop there.
+  @max_folders 1_000
+  @max_depth 16
 
   @typedoc """
   What `subscribe/3` returns: the folder plus a snapshot taken atomically with the
@@ -84,6 +87,7 @@ defmodule Mailstore.Mailbox.AccountServer do
           retained_from_uid: pos_integer | nil,
           messages_count: non_neg_integer,
           unseen_count: non_neg_integer,
+          bytes: non_neg_integer,
           uids: UidMap.t(),
           first_unseen: pos_integer | nil,
           keywords: [String.t()],
@@ -102,6 +106,7 @@ defmodule Mailstore.Mailbox.AccountServer do
           retained_from_uid: pos_integer | nil,
           messages_count: non_neg_integer,
           unseen_count: non_neg_integer,
+          bytes: non_neg_integer,
           recent: non_neg_integer
         }
 
@@ -195,11 +200,12 @@ defmodule Mailstore.Mailbox.AccountServer do
   def unseen(account_id, folder), do: call(account_id, {:unseen, folder})
 
   @doc """
-  Append `Mailstore.Core.NewMessage`s (at least one). Returns {:ok, uids}. Option:
-  `:stored_at` (default now).
+  Append `Mailstore.Core.NewMessage`s (at least one). Returns {:ok, uids}. Options:
+  `:stored_at` (default now); `:quota`, the account's quota in bytes (nil: none):
+  `{:error, :over_quota}` if the messages would take the account over it.
   """
   @spec append(integer, String.t(), [NewMessage.t(), ...], keyword) ::
-          {:ok, [pos_integer]} | {:error, :no_such_folder | call_error}
+          {:ok, [pos_integer]} | {:error, :no_such_folder | :over_quota | call_error}
   def append(account_id, folder, msgs, opts \\ []),
     do: call(account_id, {:append, folder, msgs, opts})
 
@@ -221,10 +227,12 @@ defmodule Mailstore.Mailbox.AccountServer do
   def expunge(account_id, folder, uids \\ :all), do: call(account_id, {:expunge, folder, uids})
 
   @doc """
-  CREATE, with any missing parents. Errors: `:invalid_name`, `:already_exists`.
+  CREATE, with any missing parents. Errors: `:invalid_name`, `:already_exists`,
+  `:too_many_folders`, `:too_deep` (limits: `config :mailstore, :folder_limits`).
   """
   @spec create_folder(integer, String.t()) ::
-          :ok | {:error, :invalid_name | :already_exists | call_error}
+          :ok
+          | {:error, :invalid_name | :already_exists | :too_many_folders | :too_deep | call_error}
   def create_folder(account_id, name), do: call(account_id, {:create_folder, name})
 
   @doc """
@@ -239,7 +247,8 @@ defmodule Mailstore.Mailbox.AccountServer do
   @doc """
   RENAME, children included; UIDs and UIDVALIDITY stay. Errors: `:no_such_folder`,
   `:already_exists`, `:inbox` (renaming INBOX is not supported), `:invalid_name`,
-  `:into_itself`. Sessions on a renamed folder get `{:renamed, view}`.
+  `:into_itself`, and the limits of `create_folder/2`. Sessions on a renamed folder get
+  `{:renamed, view}`.
   """
   @spec rename_folder(integer, String.t(), String.t()) ::
           :ok
@@ -249,6 +258,8 @@ defmodule Mailstore.Mailbox.AccountServer do
              | :inbox
              | :invalid_name
              | :into_itself
+             | :too_many_folders
+             | :too_deep
              | call_error}
   def rename_folder(account_id, old, new), do: call(account_id, {:rename_folder, old, new})
 
@@ -259,11 +270,13 @@ defmodule Mailstore.Mailbox.AccountServer do
 
   @doc """
   COPY `uids` of folder `from` into folder `to`. Returns {:ok, %{uidvalidity, mapping:
-  [{src_uid, dst_uid}]}} (for COPYUID); UIDs that do not exist are left out.
+  [{src_uid, dst_uid}]}} (for COPYUID); UIDs that do not exist are left out. Option
+  `:quota` as for `append/4`.
   """
-  @spec copy(integer, String.t(), [pos_integer], String.t()) ::
-          {:ok, copy_result} | {:error, :no_such_folder | call_error}
-  def copy(account_id, from, uids, to), do: call(account_id, {:copy, from, uids, to})
+  @spec copy(integer, String.t(), [pos_integer], String.t(), keyword) ::
+          {:ok, copy_result} | {:error, :no_such_folder | :over_quota | call_error}
+  def copy(account_id, from, uids, to, opts \\ []),
+    do: call(account_id, {:copy, from, uids, to, opts})
 
   @doc """
   MOVE: COPY, then expunge the originals, in one transaction. Same result as `copy/4`;
@@ -463,7 +476,10 @@ defmodule Mailstore.Mailbox.AccountServer do
   end
 
   def handle_call({:append, name, msgs, opts}, _from, st) do
+    {quota, opts} = Keyword.pop(opts, :quota)
+
     with {:ok, f} <- State.folder(st, name),
+         :ok <- within_quota(st, quota, Enum.sum_by(msgs, & &1.size)),
          {:ok, {uids, counters}} <-
            tx(st, fn -> Commands.append(st.repo, f.id, st.tenant_id, msgs, opts) end) do
       unseen = for {m, uid} <- Enum.zip(msgs, uids), not Flags.seen?(m.flags_mask), do: uid
@@ -508,11 +524,13 @@ defmodule Mailstore.Mailbox.AccountServer do
     end
   end
 
-  def handle_call({:copy, from, uids, to}, _from, st) do
+  def handle_call({:copy, from, uids, to, opts}, _from, st) do
+    max_bytes = if quota = opts[:quota], do: max(quota - State.usage(st), 0)
+
     with {:ok, src} <- State.folder(st, from),
          {:ok, dst} <- State.folder(st, to),
          {:ok, {mapping, counters}} <-
-           tx(st, fn -> Commands.copy(st.repo, src.id, uids, dst.id) end) do
+           tx(st, fn -> Commands.copy(st.repo, src.id, uids, dst.id, max_bytes: max_bytes) end) do
       # Copies keep their source flags, which the actor may not have: reload on next use.
       st =
         st
@@ -551,6 +569,7 @@ defmodule Mailstore.Mailbox.AccountServer do
     with {:ok, name} <- FolderName.normalize(name),
          :ok <- absent(st, name),
          missing = State.missing_parents(st, name),
+         :ok <- folder_limits(st, length(missing) + 1, FolderName.depth(name)),
          {:ok, :ok} <-
            tx(st, fn ->
              Commands.create_folders(st.repo, st.tenant_id, st.account_id, missing ++ [name])
@@ -592,6 +611,7 @@ defmodule Mailstore.Mailbox.AccountServer do
          :ok <- absent(st, new),
          :ok <- check(not FolderName.within?(new, old), :into_itself),
          missing = State.missing_parents(st, new),
+         :ok <- folder_limits(st, length(missing), renamed_depth(st, old, new)),
          {:ok, renamed} <- tx(st, fn -> rename_tx(st, old, new, missing) end) do
       st = State.reload_folders(st)
       for {id, name} <- renamed, do: State.notify(st, id, {:renamed, st.folders[name]})
@@ -661,6 +681,38 @@ defmodule Mailstore.Mailbox.AccountServer do
   # ---- helpers ------------------------------------------------------------
 
   # MOVE = COPY + \Deleted + UID EXPUNGE, in one transaction.
+  defp within_quota(_st, nil, _bytes), do: :ok
+
+  defp within_quota(st, quota, bytes),
+    do: if(State.usage(st) + bytes <= quota, do: :ok, else: {:error, :over_quota})
+
+  # `added` new folders, the deepest of them `depth` levels deep.
+  defp folder_limits(st, added, depth) do
+    limits = Application.get_env(:mailstore, :folder_limits, [])
+
+    cond do
+      depth > Keyword.get(limits, :max_depth, @max_depth) ->
+        {:error, :too_deep}
+
+      map_size(st.folders) + added > Keyword.get(limits, :max_folders, @max_folders) ->
+        {:error, :too_many_folders}
+
+      true ->
+        :ok
+    end
+  end
+
+  # Depth of the deepest folder a RENAME of `old` (children included) to `new` makes.
+  defp renamed_depth(st, old, new) do
+    below =
+      for name <- Map.keys(st.folders),
+          FolderName.within?(name, old),
+          reduce: 0,
+          do: (deepest -> max(deepest, FolderName.depth(name) - FolderName.depth(old)))
+
+    FolderName.depth(new) + below
+  end
+
   defp move_tx(repo, src_id, uids, dst_id) do
     {mapping, dst_counters} = Commands.copy(repo, src_id, uids, dst_id)
     moved = Enum.map(mapping, &elem(&1, 0))
