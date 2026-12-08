@@ -8,8 +8,8 @@ defmodule Mailstore.Imap.Commands.Auth do
     * per connection: each failure waits `config :mailstore, :imap,
       login_failure_delay: ms` times the number of failures so far (default 1 s), and
       the third failure ends the connection;
-    * per client address and per user name across connections:
-      `Mailstore.Imap.LoginGuard`;
+    * per user name across connections: `Mailstore.Imap.LoginGuard` (not per client
+      address: polling services share a few);
     * per node: password hashes go through `Mailstore.Directory.HashGate`, so a flood
       cannot take all CPU.
 
@@ -40,7 +40,7 @@ defmodule Mailstore.Imap.Commands.Auth do
   def handle("STARTTLS", _args, s), do: Command.no(s, "TLS is terminated by the load balancer")
 
   defp login(s, user, pass) do
-    with :ok <- LoginGuard.check(s.client, user),
+    with :ok <- LoginGuard.check(user),
          {:ok, account} <- Directory.authenticate(user, pass) do
       account = %{id: account.id, tenant_id: account.tenant_id, address: account.address}
 
@@ -50,7 +50,7 @@ defmodule Mailstore.Imap.Commands.Auth do
       )
     else
       {:error, :invalid_credentials} ->
-        :ok = LoginGuard.failed(s.client, user)
+        :ok = LoginGuard.failed(user)
         failure(s, user, :invalid_credentials, "[AUTHENTICATIONFAILED] Invalid credentials")
 
       {:error, :blocked} ->

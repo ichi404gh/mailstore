@@ -210,44 +210,55 @@ defmodule Mailstore.Imap.Fetch do
   @doc """
   One `* n FETCH (...)` line. `msg` is a `Mailbox.fetch_meta/4` row, `raw` the bytes or
   nil. A row without a stored MIME tree gets one parsed from `raw`.
+
+  Builds the whole line at once; `Imap.Commands.Fetch` sends it item by item instead
+  (`tree/3`, `render_item/4`), so that only one body section is in memory at a time.
   """
   @spec render(pos_integer, [item], message, binary | nil) :: iodata
   def render(seq, items, msg, raw) do
-    tree = Map.get(msg, :bodystructure) || (raw && needs_structure?(items) && Mime.parse(raw))
+    tree = tree(items, msg, raw)
+    parts = items |> Enum.map(&render_item(&1, msg, raw, tree)) |> Enum.intersperse(" ")
+    [line_start(seq), parts, ")\r\n"]
+  end
 
-    parts =
-      items
-      |> Enum.map(fn
-        :uid ->
-          ["UID ", Integer.to_string(msg.uid)]
+  @doc "The start of a FETCH response line: `* n FETCH (`."
+  @spec line_start(pos_integer) :: iodata
+  def line_start(seq), do: ["* ", Integer.to_string(seq), " FETCH ("]
 
-        :flags ->
-          ["FLAGS ", Format.flags(msg.flags)]
+  @doc """
+  The MIME tree the items need: the stored one, or parsed from `raw` for a row stored
+  without it. Nil when no item needs it.
+  """
+  @spec tree([item], message, binary | nil) :: map | nil
+  def tree(items, msg, raw),
+    do: Map.get(msg, :bodystructure) || (raw && needs_structure?(items) && Mime.parse(raw)) || nil
 
-        :internaldate ->
-          ["INTERNALDATE ", Format.datetime(msg.internal_date)]
+  @doc """
+  One data item of a FETCH response line. Body sections are slices of `raw` (no copy),
+  except HEADER.FIELDS and HEADER.FIELDS.NOT, which build their lines anew.
+  """
+  @spec render_item(item, message, binary | nil, map | nil) :: iodata
+  def render_item(:uid, msg, _raw, _tree), do: ["UID ", Integer.to_string(msg.uid)]
+  def render_item(:flags, msg, _raw, _tree), do: ["FLAGS ", Format.flags(msg.flags)]
 
-        :size ->
-          ["RFC822.SIZE ", Integer.to_string(msg.size)]
+  def render_item(:internaldate, msg, _raw, _tree),
+    do: ["INTERNALDATE ", Format.datetime(msg.internal_date)]
 
-        :envelope ->
-          ["ENVELOPE ", Format.envelope(msg.envelope)]
+  def render_item(:size, msg, _raw, _tree), do: ["RFC822.SIZE ", Integer.to_string(msg.size)]
+  def render_item(:envelope, msg, _raw, _tree), do: ["ENVELOPE ", Format.envelope(msg.envelope)]
 
-        :body_structure ->
-          ["BODY ", Format.body_structure(tree, false)]
+  def render_item(:body_structure, _msg, _raw, tree),
+    do: ["BODY ", Format.body_structure(tree, false)]
 
-        :bodystructure ->
-          ["BODYSTRUCTURE ", Format.body_structure(tree, true)]
+  def render_item(:bodystructure, _msg, _raw, tree),
+    do: ["BODYSTRUCTURE ", Format.body_structure(tree, true)]
 
-        {:body, _peek, section, partial, name} ->
-          case extract(raw || "", tree, section) do
-            nil -> [name, " NIL"]
-            data -> [name, " ", Format.literal(slice(data, partial))]
-          end
-      end)
-      |> Enum.intersperse(" ")
-
-    ["* ", Integer.to_string(seq), " FETCH (", parts, ")\r\n"]
+  def render_item({:body, _peek, section, partial, name}, _msg, raw, tree) do
+    case data(raw || "", tree, section) do
+      nil -> [name, " NIL"]
+      data when partial == nil -> [name, " ", Format.literal(data)]
+      data -> [name, " ", Format.literal(slice(IO.iodata_to_binary(data), partial))]
+    end
   end
 
   @doc """
@@ -255,9 +266,18 @@ defmodule Mailstore.Imap.Fetch do
   on the raw bytes alone; part paths need the MIME tree (a `Mailstore.Core.Mime` node).
   """
   @spec extract(binary, map | nil, section) :: binary | nil
-  def extract(raw, _tree, {[], kind}), do: extract(raw, kind)
+  def extract(raw, tree, section) do
+    case data(raw, tree, section) do
+      nil -> nil
+      data -> IO.iodata_to_binary(data)
+    end
+  end
 
-  def extract(raw, tree, {path, kind}) do
+  # As extract/3, but HEADER.FIELDS(.NOT) stay iodata: references to the lines of the
+  # message, not a copy of them.
+  defp data(raw, _tree, {[], kind}), do: top(raw, kind)
+
+  defp data(raw, tree, {path, kind}) do
     case Mime.part(tree, path) do
       nil ->
         nil
@@ -277,16 +297,18 @@ defmodule Mailstore.Imap.Fetch do
   defp message_section(raw, msg, :text), do: Mime.slice(raw, msg["b"])
 
   defp message_section(raw, msg, {_, _} = fields),
-    do: extract(Mime.slice(raw, msg["h"]), fields)
+    do: top(Mime.slice(raw, msg["h"]), fields)
 
   @doc false
   # A top-level section of a message (or of an encapsulated message's bytes).
   @spec extract(binary, kind) :: binary
-  def extract(raw, :full), do: raw
-  def extract(raw, :header), do: raw |> split() |> elem(0)
-  def extract(raw, :text), do: raw |> split() |> elem(1)
-  def extract(raw, {:fields, names}), do: header_fields(raw, &(&1 in names))
-  def extract(raw, {:fields_not, names}), do: header_fields(raw, &(&1 not in names))
+  def extract(raw, kind), do: raw |> top(kind) |> IO.iodata_to_binary()
+
+  defp top(raw, :full), do: raw
+  defp top(raw, :header), do: raw |> split() |> elem(0)
+  defp top(raw, :text), do: raw |> split() |> elem(1)
+  defp top(raw, {:fields, names}), do: header_fields(raw, &(&1 in names))
+  defp top(raw, {:fields_not, names}), do: header_fields(raw, &(&1 not in names))
 
   # Header block including the empty line that ends it, and the text after it.
   defp split(raw) do
@@ -299,33 +321,67 @@ defmodule Mailstore.Imap.Fetch do
     end
   end
 
+  # The selected fields as iodata, then the empty line that ends a header. One pass
+  # over the header without a list of its lines: consecutive kept lines that end in
+  # CRLF go out as one slice of `raw`, a kept line ending in a bare LF as its bytes and
+  # CRLF. Memory is the number of runs, not of lines, so a huge header costs no more
+  # than its own size, however many lines it has.
   defp header_fields(raw, keep?) do
     {header, _} = split(raw)
-
-    header
-    |> String.split(~r/\r?\n/)
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.chunk_while(
-      [],
-      fn
-        <<c, _::binary>> = line, acc when c in [?\s, ?\t] and acc != [] -> {:cont, [line | acc]}
-        line, [] -> {:cont, [line]}
-        line, acc -> {:cont, Enum.reverse(acc), [line]}
-      end,
-      fn
-        [] -> {:cont, []}
-        acc -> {:cont, Enum.reverse(acc), []}
-      end
-    )
-    |> Enum.filter(fn [first | _] ->
-      case :binary.split(first, ":") do
-        [name, _] -> keep?.(name |> String.trim() |> String.downcase())
-        _ -> false
-      end
-    end)
-    |> Enum.map_join(fn lines -> Enum.map_join(lines, &(&1 <> "\r\n")) end)
-    |> Kernel.<>("\r\n")
+    [fields(header, 0, byte_size(header), keep?, nil, nil, []), "\r\n"]
   end
+
+  # `cur`: whether the field being read is kept (nil before the first field), `run`: the
+  # offset where the open run of kept CRLF lines starts.
+  defp fields(h, pos, size, _keep?, _cur, run, acc) when pos >= size,
+    do: Enum.reverse(close_run(h, run, size, acc))
+
+  defp fields(h, pos, size, keep?, cur, run, acc) do
+    {stop, next, crlf?} = line_end(h, pos, size)
+
+    # The empty line comes only at the end: split/1 cuts the header there.
+    if stop == pos do
+      fields(h, next, size, keep?, cur, nil, close_run(h, run, pos, acc))
+    else
+      kept = keep_line?(h, pos, stop, keep?, cur)
+
+      case {kept, crlf?} do
+        {true, true} ->
+          fields(h, next, size, keep?, kept, run || pos, acc)
+
+        {true, false} ->
+          acc = ["\r\n", binary_part(h, pos, stop - pos) | close_run(h, run, pos, acc)]
+          fields(h, next, size, keep?, kept, nil, acc)
+
+        {false, _} ->
+          fields(h, next, size, keep?, kept, nil, close_run(h, run, pos, acc))
+      end
+    end
+  end
+
+  # End of the line's bytes, start of the next line, whether it ends in CRLF.
+  defp line_end(h, pos, size) do
+    case :binary.match(h, "\n", scope: {pos, size - pos}) do
+      {i, 1} when i > pos and binary_part(h, i - 1, 1) == "\r" -> {i - 1, i + 1, true}
+      {i, 1} -> {i, i + 1, false}
+      :nomatch -> {size, size, false}
+    end
+  end
+
+  # A continuation line (starts with a space or tab) belongs to the field before it.
+  defp keep_line?(h, pos, _stop, _keep?, cur)
+       when cur != nil and binary_part(h, pos, 1) in [" ", "\t"],
+       do: cur
+
+  defp keep_line?(h, pos, stop, keep?, _cur) do
+    case :binary.match(h, ":", scope: {pos, stop - pos}) do
+      {i, 1} -> keep?.(h |> binary_part(pos, i - pos) |> String.trim() |> String.downcase())
+      :nomatch -> false
+    end
+  end
+
+  defp close_run(_h, nil, _pos, acc), do: acc
+  defp close_run(h, start, pos, acc), do: [binary_part(h, start, pos - start) | acc]
 
   defp slice(data, nil), do: data
   defp slice(data, {start, _len}) when start >= byte_size(data), do: ""

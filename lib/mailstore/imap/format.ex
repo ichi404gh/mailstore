@@ -15,9 +15,10 @@ defmodule Mailstore.Imap.Format do
     if quotable?(s), do: [?", escape(s), ?"], else: literal(s)
   end
 
-  @doc "A literal: `{size}` CRLF and the bytes as they are."
-  @spec literal(binary) :: iodata
-  def literal(s), do: ["{", Integer.to_string(byte_size(s)), "}\r\n", s]
+  @doc "A literal: `{size}` CRLF and the bytes (a binary or iodata) as they are."
+  @spec literal(iodata) :: iodata
+  def literal(s) when is_binary(s), do: ["{", Integer.to_string(byte_size(s)), "}\r\n", s]
+  def literal(s), do: ["{", Integer.to_string(IO.iodata_length(s)), "}\r\n", s]
 
   # \z, not $: PCRE's $ also matches before a final LF, which would go out quoted.
   defp quotable?(s), do: byte_size(s) <= 1024 and s =~ ~r/\A[\x20-\x7e]*\z/

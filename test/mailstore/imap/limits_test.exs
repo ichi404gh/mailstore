@@ -7,6 +7,7 @@ defmodule Mailstore.Imap.LimitsTest do
   use Mailstore.DataCase, async: false
   import ExUnit.CaptureLog
 
+  alias Mailstore.Core.NewMessage
   alias Mailstore.Directory.{HashGate, Password}
   alias Mailstore.Imap
   alias Mailstore.Imap.{Args, Batching, Fetch, Format, Framing, LoginGuard, Parser, SequenceSet}
@@ -123,27 +124,27 @@ defmodule Mailstore.Imap.LimitsTest do
       refute log =~ "hunter2"
     end
 
-    test "too many failures for a name or from an address block LOGIN for a while" do
+    test "too many failures for a name block LOGIN for it, not for its address" do
       config = Application.get_env(:mailstore, :login_guard, [])
-      Application.put_env(:mailstore, :login_guard, max_per_user: 2, max_per_ip: 4)
+      Application.put_env(:mailstore, :login_guard, max_per_user: 2)
       on_exit(fn -> Application.put_env(:mailstore, :login_guard, config) end)
       account_fixture("carol@acme.test", password: "secret")
+      ip = {198, 51, 100, 9}
 
       capture_log(fn ->
-        for _ <- 1..2, do: cmd(Session.new(), "a LOGIN carol@acme.test wrong")
+        for _ <- 1..2, do: cmd(Session.new(client: ip), "a LOGIN carol@acme.test wrong")
         # Even the right password is refused now.
         {out, _} = cmd(Session.new(), "a LOGIN Carol@acme.test secret")
         assert out =~ "a NO [UNAVAILABLE] Too many failed logins"
 
-        ip = {198, 51, 100, 9}
-        for i <- 1..4, do: cmd(Session.new(client: ip), "a LOGIN nobody#{i}@acme.test x")
+        # Many failing names from one address (a poller with stale passwords) do not
+        # lock out the others it logs in to.
+        for i <- 1..50, do: cmd(Session.new(client: ip), "a LOGIN nobody#{i}@acme.test x")
         {out, _} = cmd(Session.new(client: ip), "a LOGIN bob@acme.test secret")
-        assert out =~ "a NO [UNAVAILABLE]"
-        {out, _} = cmd(Session.new(client: {198, 51, 100, 10}), "a LOGIN bob@acme.test secret")
         assert out =~ "a OK"
       end)
 
-      assert :ok = LoginGuard.check(nil, "dave@acme.test")
+      assert :ok = LoginGuard.check("dave@acme.test")
     end
 
     test "a corrupt stored hash is a mismatch, not a crash" do
@@ -215,6 +216,102 @@ defmodule Mailstore.Imap.LimitsTest do
 
       distinct = for i <- 1..9, do: {:atom, "BODY.PEEK[HEADER.FIELDS (X#{i})]"}
       assert {:error, "Too many body sections"} = Fetch.parse(distinct)
+    end
+
+    test "HEADER.FIELDS(.NOT) gives the same bytes as the line-list version" do
+      pieces = [
+        "From: a@x\r\n",
+        "Subject: hi\n",
+        " continued\r\n",
+        "\tcontinued\n",
+        "NoColon\r\n",
+        " lead: x\r\n",
+        "X-A: 1\r\n",
+        "x-a : 2\n",
+        "X-B: 3\r\r\n",
+        "X-C:\r\n"
+      ]
+
+      :rand.seed(:exsss, {1, 2, 3})
+
+      for _ <- 1..500 do
+        header = for _ <- 1..:rand.uniform(12), into: "", do: Enum.random(pieces)
+        raw = header <> Enum.random(["\r\nbody", "\nbody", ""])
+
+        for kind <- [{:fields, ["x-a", "subject"]}, {:fields_not, ["x-a"]}, {:fields, []}] do
+          assert Fetch.extract(raw, kind) == reference_fields(raw, kind), inspect({raw, kind})
+        end
+      end
+    end
+
+    test "body sections go out one by one, small items together", %{account: account} do
+      # A 2 MiB header: each HEADER.FIELDS.NOT section is a fresh copy of it.
+      pad = for i <- 1..32_768, into: "", do: "X-Pad-#{i}: #{String.duplicate("p", 48)}\r\n"
+      raw = pad <> raw_message(subject: "big header")
+      header = byte_size(pad)
+      {:ok, _} = Mailbox.append(account.id, "INBOX", [NewMessage.from_raw(raw)])
+      msgs = for i <- 1..300, do: new_message(subject: "small #{i}")
+      {:ok, _} = Mailbox.append(account.id, "INBOX", msgs)
+
+      parent = self()
+      s = login(writer: fn out -> send(parent, {:out, IO.iodata_length(out)}) end)
+      {_, s} = cmd(s, "s SELECT INBOX")
+
+      sections = Enum.map_join(1..8, " ", &"BODY.PEEK[HEADER.FIELDS.NOT (X-Pad-#{&1})]")
+      {out, s} = cmd(s, "f FETCH 1 (UID #{sections})")
+      assert out =~ "f OK"
+      sizes = chunk_sizes()
+      # Every section is sent alone, none waits for the others.
+      assert length(sizes) >= 8
+      assert Enum.max(sizes) < header + 300 * 1024
+      assert Enum.sum(sizes) > 8 * (header - 8 * 64)
+
+      # 300 short lines: one write per batch of 200 rows, not one per message.
+      {_, _} = cmd(s, "g FETCH 2:* (UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+      assert chunk_sizes() |> Enum.reject(&(&1 == 0)) |> length() == 2
+    end
+  end
+
+  # The implementation before the single-pass one: a list of lines, grouped by field.
+  defp reference_fields(raw, {kind, names}) do
+    keep? = if kind == :fields, do: &(&1 in names), else: &(&1 not in names)
+
+    header =
+      case :binary.match(raw, ["\r\n\r\n", "\n\n"]) do
+        {pos, len} -> binary_part(raw, 0, pos + len)
+        :nomatch -> raw
+      end
+
+    header
+    |> String.split(~r/\r?\n/)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.chunk_while(
+      [],
+      fn
+        <<c, _::binary>> = line, acc when c in [?\s, ?\t] and acc != [] -> {:cont, [line | acc]}
+        line, [] -> {:cont, [line]}
+        line, acc -> {:cont, Enum.reverse(acc), [line]}
+      end,
+      fn
+        [] -> {:cont, []}
+        acc -> {:cont, Enum.reverse(acc), []}
+      end
+    )
+    |> Enum.filter(fn [first | _] ->
+      case :binary.split(first, ":") do
+        [name, _] -> keep?.(name |> String.trim() |> String.downcase())
+        _ -> false
+      end
+    end)
+    |> Enum.map_join(fn lines -> Enum.map_join(lines, &(&1 <> "\r\n")) end)
+    |> Kernel.<>("\r\n")
+  end
+
+  defp chunk_sizes(acc \\ []) do
+    receive do
+      {:out, n} -> chunk_sizes([n | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 

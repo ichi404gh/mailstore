@@ -60,21 +60,56 @@ defmodule Mailstore.Imap.Commands.Fetch do
       |> Enum.reduce(acc, fn group, acc ->
         raw_uids = for m <- group, needs_raw?.(m), do: m.uid
         raws = Mailbox.fetch_raw_many(account.tenant_id, folder.id, raw_uids)
-        Session.emit(s, acc, render(s, group, items, seen_now, raws))
+        render(s, acc, group, items, seen_now, raws)
       end)
 
     {acc, s}
   end
 
-  defp render(s, msgs, items, seen_now, raws) do
-    for m <- msgs, seq = UidMap.seq(s.map, m.uid), seq != nil do
-      items =
-        if MapSet.member?(seen_now, m.uid) and :flags not in items,
-          do: items ++ [:flags],
-          else: items
+  # Responses go out through a buffer: small items collect until @flush_bytes, and a
+  # body section is sent as soon as it is rendered. Slices of the raw message cost
+  # nothing, but HEADER.FIELDS(.NOT) builds its lines anew, so a message asking for 8
+  # different ones over a huge header would otherwise hold 8 copies of it, times every
+  # message of the group, until the whole group was sent.
+  @flush_bytes 256 * 1024
 
-      Items.render(seq, items, m, raws[m.uid])
-    end
+  defp render(s, acc, msgs, items, seen_now, raws) do
+    {pending, size, acc} =
+      for m <- msgs, seq = UidMap.seq(s.map, m.uid), seq != nil, reduce: {[], 0, acc} do
+        buf ->
+          items =
+            if MapSet.member?(seen_now, m.uid) and :flags not in items,
+              do: items ++ [:flags],
+              else: items
+
+          render_message(s, buf, seq, items, m, raws[m.uid])
+      end
+
+    if size > 0, do: Session.emit(s, acc, pending), else: acc
+  end
+
+  defp render_message(s, buf, seq, items, msg, raw) do
+    tree = Items.tree(items, msg, raw)
+    buf = push(s, buf, Items.line_start(seq))
+
+    buf =
+      items
+      |> Enum.with_index()
+      |> Enum.reduce(buf, fn {item, i}, buf ->
+        sep = if i == 0, do: [], else: " "
+        push(s, buf, [sep, Items.render_item(item, msg, raw, tree)])
+      end)
+
+    push(s, buf, ")\r\n")
+  end
+
+  defp push(s, {pending, size, acc}, out) do
+    size = size + IO.iodata_length(out)
+    pending = [pending, out]
+
+    if size >= @flush_bytes,
+      do: {[], 0, Session.emit(s, acc, pending)},
+      else: {pending, size, acc}
   end
 
   # A non-PEEK body fetch in a read-write folder sets \Seen. Returns the rows with

@@ -125,9 +125,10 @@ config :mailstore, :delivery_dedup_days, 8
 # PBKDF2 cost for new password hashes.
 config :mailstore, :pbkdf2_iterations, 100_000
 
-# Failed LOGINs per client address and per user name in a window, per node
-# (Mailstore.Imap.LoginGuard): over the limit, LOGIN is refused until the window ends.
-config :mailstore, :login_guard, window_ms: :timer.minutes(10), max_per_ip: 50, max_per_user: 20
+# Failed LOGINs per user name in a window, per node (Mailstore.Imap.LoginGuard): over the
+# limit, LOGIN for that name is refused until the window ends. No limit per client
+# address: polling services log in to many mailboxes from a few addresses.
+config :mailstore, :login_guard, window_ms: :timer.minutes(10), max_per_user: 20
 
 # Password hashes computed at once per node, and callers that may wait for a slot
 # (Mailstore.Directory.HashGate). Default concurrency: half the schedulers.
