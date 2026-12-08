@@ -38,7 +38,7 @@ defmodule Mailstore.Core.RulesTest do
     out = Rules.evaluate([discard, redirect], @plain)
     assert out.matched == ["r", "d"]
     assert out.keep == nil and out.discarded
-    assert out.copies == [{{:address, "b@x"}, @plain}]
+    assert out.copies == [{{:address, "b@x", nil}, @plain}]
   end
 
   test "keep stores the message as it is at that moment; later edits go to later copies" do
@@ -94,6 +94,26 @@ defmodule Mailstore.Core.RulesTest do
 
       assert %{keep: nil, discarded: false} =
                Rules.evaluate([fwd], @plain, forwardings: @fwd_redirect)
+    end
+
+    test "variables from the message cannot break a header: no CR, LF or NUL, 512 bytes at most" do
+      fwd =
+        rule!(%{
+          "name" => "fw",
+          "stage" => "forward",
+          "actions" => [%{"forward" => %{"headers" => [["X-Receiver", "${from_address}"]]}}]
+        })
+
+      # A bare CR survives header parsing (lines end at LF or CRLF).
+      hostile = msg([{"From", "<ann@example.org\rBcc: victim@example.net>"}])
+      [{_, copy}] = Rules.evaluate([fwd], hostile, forwardings: @fwd_copy).copies
+      assert "X-Receiver: ann@example.orgBcc: victim@example.net\r\n" <> _ = copy
+
+      long = msg([{"From", "<#{String.duplicate("é", 400)}@example.org>"}])
+      [{_, copy}] = Rules.evaluate([fwd], long, forwardings: @fwd_copy).copies
+      [line | _] = String.split(copy, "\r\n")
+      assert byte_size(line) <= byte_size("X-Receiver: ") + 512
+      assert String.valid?(line)
     end
 
     test "a detect rule that stops keeps the message out of forwarding" do
@@ -196,5 +216,14 @@ defmodule Mailstore.Core.RulesTest do
 
     assert {:error, "add_header" <> _} =
              Rules.compile(%{base | "actions" => [%{"add_header" => ["X", "a\r\nb"]}]})
+
+    # A redirect address is a literal: a variable would let the message pick it.
+    for address <- ["${from_address}", "a@x\r\nBcc: b@y", "not an address", "<a@x>", "a@x,b@y"] do
+      assert {:error, "redirect: expected a literal address" <> _} =
+               Rules.compile(%{base | "actions" => [%{"redirect" => address}]})
+    end
+
+    assert {:ok, _} =
+             Rules.compile(%{base | "actions" => [%{"redirect" => "Bounces+x@mail.example"}]})
   end
 end

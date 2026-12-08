@@ -23,6 +23,8 @@ defmodule Mailstore.Core.Rules.Engine do
     :headers,
     :class,
     :vars,
+    # Scope of the rule whose actions are running (`Rules.t()` `scope`).
+    :scope,
     forwardings: [],
     # Text parts of the body and their case-folded copies, computed on first use.
     parts: nil,
@@ -63,6 +65,7 @@ defmodule Mailstore.Core.Rules.Engine do
 
     %{
       keep: st.keep || if(st.implicit_keep, do: st.raw),
+      message: st.raw,
       discarded: st.discarded,
       copies: Enum.reverse(st.copies),
       class: st.class,
@@ -88,7 +91,10 @@ defmodule Mailstore.Core.Rules.Engine do
     {hit, st} = test(rule.test, %{st | captures: []})
 
     st =
-      if hit, do: run_actions(%{st | matched: [rule.name | st.matched]}, rule.actions), else: st
+      if hit,
+        do:
+          run_actions(%{st | matched: [rule.name | st.matched], scope: rule.scope}, rule.actions),
+        else: st
 
     run_stage(st, rest)
   end
@@ -104,10 +110,12 @@ defmodule Mailstore.Core.Rules.Engine do
   defp act(:discard, st), do: %{st | implicit_keep: false, discarded: true}
   defp act({:forward, headers}, st), do: forward(st, headers)
 
+  # The address is a literal (the compiler refuses variables in it); the rule's scope
+  # goes along, for Delivery to decide which of our mailboxes it may reach.
   defp act({:redirect, address}, st),
     do: %{
       st
-      | copies: [{{:address, expand(address, st)}, st.raw} | st.copies],
+      | copies: [{{:address, address, st.scope}, st.raw} | st.copies],
         implicit_keep: false
     }
 
@@ -261,6 +269,8 @@ defmodule Mailstore.Core.Rules.Engine do
   ## Variables
 
   # What the Sieve script set as variables: From address, envelope recipient, Message-ID.
+  # The sender controls them, and they go into header values: CR, LF and NUL are
+  # dropped (a bare CR survives header parsing) and the length is capped.
   defp vars(headers, to_address) do
     from = Headers.get(headers, "from")
 
@@ -278,6 +288,17 @@ defmodule Mailstore.Core.Rules.Engine do
       "to_address" => to_address || "",
       "message_id" => Headers.get(headers, "message-id") || "no_message_id_found"
     }
+    |> Map.new(fn {k, v} -> {k, header_safe(v)} end)
+  end
+
+  @max_var_bytes 512
+
+  defp header_safe(value) do
+    value = String.replace(value, ["\r", "\n", <<0>>], "")
+
+    if byte_size(value) > @max_var_bytes,
+      do: value |> binary_part(0, @max_var_bytes) |> String.replace_invalid(""),
+      else: value
   end
 
   defp expand(value, st) do

@@ -136,6 +136,20 @@ if topic = System.get_env("MAILSTORE_OUTBOUND_KAFKA_TOPIC") do
            topic: topic,
            relay: System.fetch_env!("MAILSTORE_OUTBOUND_KAFKA_RELAY")
          )
+
+  # SRS for the envelope sender of forwards (Mailstore.Outbound.SRS): both or neither.
+  case {System.get_env("MAILSTORE_OUTBOUND_SRS_DOMAIN"),
+        System.get_env("MAILSTORE_OUTBOUND_SRS_SECRET")} do
+    {nil, nil} ->
+      :ok
+
+    {domain, secret} when is_binary(domain) and is_binary(secret) and byte_size(secret) >= 16 ->
+      config :mailstore, :outbound, srs: [domain: domain, secret: secret]
+
+    _ ->
+      raise "MAILSTORE_OUTBOUND_SRS_DOMAIN needs MAILSTORE_OUTBOUND_SRS_SECRET " <>
+              "(16 bytes or more), and the other way round"
+  end
 end
 
 # Retention policies as JSON, e.g.

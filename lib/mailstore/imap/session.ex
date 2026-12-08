@@ -267,6 +267,9 @@ defmodule Mailstore.Imap.Session do
     end
   rescue
     e -> failure(cmd, e, __STACKTRACE__, s)
+  catch
+    # A call to the account actor timed out, or the actor went down during it.
+    :exit, reason -> exit_failure(cmd, reason, s)
   end
 
   defp allowed?(:any, _state), do: true
@@ -279,7 +282,7 @@ defmodule Mailstore.Imap.Session do
 
   # A failover or lost connection is the client's to retry; anything else is a bug.
   defp failure(cmd, e, stacktrace, s) do
-    if Mailbox.Unavailable.transient?(e) do
+    if Mailbox.Unavailable.transient?(e) or erpc_unavailable?(e) do
       Logger.warning("IMAP #{cmd}: storage unavailable: #{Exception.message(e)}")
       Command.no(s, "[UNAVAILABLE] Mail storage temporarily unavailable, try again")
     else
@@ -293,6 +296,43 @@ defmodule Mailstore.Imap.Session do
       Command.no(s, "[SERVERBUG] Internal error")
     end
   end
+
+  # A call to the actor on another node timed out, or the node is gone.
+  defp erpc_unavailable?(%ErlangError{original: {:erpc, r}}), do: r in [:timeout, :noconnection]
+  defp erpc_unavailable?(_), do: false
+
+  # The actor was busy past the call timeout (a long write of another session of the
+  # account), was stopping, or its node went away: the client may retry, as after a
+  # failover. A crash of the actor during the call is a bug. Only the reason is logged:
+  # the call itself carries the command's data (an APPEND's message).
+  defp exit_failure(cmd, reason, s) do
+    case exit_reason(reason) do
+      r
+      when r in [:timeout, :noproc, :normal, :shutdown, :noconnection] or
+             (is_tuple(r) and elem(r, 0) in [:shutdown, :nodedown]) ->
+        Logger.warning("IMAP #{cmd}: account actor unavailable: #{inspect(r)}")
+        Command.no(s, "[UNAVAILABLE] Mail storage temporarily unavailable, try again")
+
+      {%{__exception__: true} = e, stacktrace} when is_list(stacktrace) ->
+        Logger.error(
+          "IMAP #{cmd}: account actor crashed: " <>
+            Exception.format_banner(:error, e) <>
+            "\n" <> Exception.format_stacktrace(Enum.map(stacktrace, &arity_only/1))
+        )
+
+        Command.no(s, "[SERVERBUG] Internal error")
+
+      r ->
+        Logger.error("IMAP #{cmd}: account actor exited: #{inspect(r, limit: 5)}")
+        Command.no(s, "[SERVERBUG] Internal error")
+    end
+  end
+
+  # GenServer.call exits with {reason, {GenServer, :call, args}}; through :erpc from
+  # another node that comes wrapped in {:exception, _}.
+  defp exit_reason({:exception, reason}), do: exit_reason(reason)
+  defp exit_reason({reason, {GenServer, :call, _}}), do: reason
+  defp exit_reason(reason), do: reason
 
   defp arity_only({m, f, args, loc}) when is_list(args), do: {m, f, length(args), loc}
   defp arity_only(entry), do: entry

@@ -37,6 +37,8 @@ defmodule Mailstore.Mailbox.Cold do
   @magic "MSTRPAK1"
   # Ranges of one pack closer than this are fetched in one request.
   @coalesce_gap 256 * 1024
+  # One request to the cold store, in a read for FETCH, COPY or MOVE.
+  @read_timeout 60_000
 
   @typedoc "A body as stored: `Mailstore.Core.BodyCodec` codec and data."
   @type body :: {codec :: non_neg_integer, data :: binary}
@@ -304,7 +306,9 @@ defmodule Mailstore.Mailbox.Cold do
   @doc """
   Bodies of `uids` that are in the cold tier: `%{uid => {codec, data}}`. Ranges of one
   pack that lie close together are fetched in one request; packs in parallel. Raises
-  if the store fails.
+  `Mailstore.Mailbox.Unavailable` if the store fails or a request takes longer than a
+  minute, so that an actor reading for COPY or MOVE answers an error instead of
+  crashing.
   """
   @spec read(module, integer, [pos_integer]) :: %{pos_integer => body}
   def read(_repo, _folder_id, []), do: %{}
@@ -327,17 +331,35 @@ defmodule Mailstore.Mailbox.Cold do
     end)
     |> Task.async_stream(
       fn {key, {from, to, entries}} ->
-        {:ok, data} = ColdStore.get_range(key, from, to - from)
+        # The tasks are linked: an exception here must not take the caller down.
+        try do
+          case ColdStore.get_range(key, from, to - from) do
+            {:ok, data} ->
+              for [uid, codec, offset, length, _key] <- entries,
+                  do: {uid, {codec, binary_part(data, offset - from, length)}}
 
-        for [uid, codec, offset, length, _key] <- entries,
-            do: {uid, {codec, binary_part(data, offset - from, length)}}
+            {:error, reason} ->
+              {:error, key, reason}
+          end
+        rescue
+          e -> {:error, key, Exception.message(e)}
+        end
       end,
       max_concurrency: 8,
-      timeout: 60_000
+      timeout: @read_timeout,
+      on_timeout: :kill_task
     )
-    |> Enum.flat_map(fn {:ok, bodies} -> bodies end)
+    |> Enum.flat_map(fn
+      {:ok, {:error, key, reason}} -> unavailable("cold store: #{key}: #{inspect(reason)}")
+      {:ok, bodies} -> bodies
+      {:exit, :timeout} -> unavailable("cold store: no answer in #{@read_timeout} ms")
+      {:exit, reason} -> unavailable("cold store: read failed: #{inspect(reason)}")
+    end)
     |> Map.new()
   end
+
+  @spec unavailable(String.t()) :: no_return
+  defp unavailable(message), do: raise(Mailstore.Mailbox.Unavailable, message: message)
 
   # [{from, to, entries}]: runs of entries whose gaps are below @coalesce_gap.
   defp coalesce(entries) do

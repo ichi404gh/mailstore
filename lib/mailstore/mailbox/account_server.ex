@@ -7,6 +7,13 @@ defmodule Mailstore.Mailbox.AccountServer do
     loser gets `{:error, {:already_started, pid}}` and uses the winner's pid.
   * Lives while it has subscribers, then for `:account_idle_timeout` after the last
     activity, then stops with `:normal`. Nothing to save: the database is the truth.
+  * Never restarted by its supervisor (`restart: :temporary`): the next caller starts a
+    new one (`ensure/1`), and sessions that had it monitored resubscribe. A restart
+    would bring nothing back, and restarts of a million actors would count against one
+    supervisor's limit: a few crashes in a row on a node would stop all of its actors.
+  * A database error while it updates its state from a delivery or after a write
+    (`FolderCache.advance/6` reads the UIDs it has not heard about) stops it with
+    `{:shutdown, :unavailable}` after the reply: its sessions resubscribe and resync.
   * Serializes writes for the account and pushes deltas to the sessions that have the
     affected folder selected. Reads (FETCH, SEARCH) go straight to the shard
     (`Mailstore.Mailbox` read functions).
@@ -55,7 +62,7 @@ defmodule Mailstore.Mailbox.AccountServer do
   session should monitor the pid returned by `subscribe/3` and resubscribe (then resync
   by MODSEQ) if it goes down.
   """
-  use GenServer, restart: :transient
+  use GenServer, restart: :temporary
   require Logger
 
   alias Mailstore.Core.{Flags, FolderName, NewMessage, UidMap}
@@ -66,6 +73,7 @@ defmodule Mailstore.Mailbox.AccountServer do
 
   @registry Mailstore.Mailbox.Registry
   @supervisor Mailstore.Mailbox.AccountSupervisor
+  # How long a caller waits for the actor (config :actor_call_timeout).
   @call_timeout 15_000
   # Folder limits per account (config :folder_limits): CREATE and RENAME stop there.
   @max_folders 1_000
@@ -365,7 +373,7 @@ defmodule Mailstore.Mailbox.AccountServer do
         local_call(account_id, msg)
       else
         try do
-          :erpc.call(owner, __MODULE__, :local_call, [account_id, msg], @call_timeout + 1_000)
+          :erpc.call(owner, __MODULE__, :local_call, [account_id, msg], call_timeout() + 1_000)
         catch
           :error, {:erpc, :noconnection} when attempts > 1 ->
             Process.sleep(200)
@@ -398,8 +406,10 @@ defmodule Mailstore.Mailbox.AccountServer do
   def local_call(account_id, msg, attempts \\ 3) do
     case ensure(account_id) do
       {:ok, pid} ->
+        timeout = call_timeout()
+
         try do
-          with {:error, :tenant_moved} = moved <- GenServer.call(pid, msg, @call_timeout) do
+          with {:error, :tenant_moved} = moved <- GenServer.call(pid, msg, timeout) do
             # Look the tenant's shard up again here, where the next actor will start.
             Directory.Cache.refresh()
             moved
@@ -408,13 +418,15 @@ defmodule Mailstore.Mailbox.AccountServer do
           :exit, {reason, _} when attempts > 1 ->
             if stopping?(reason),
               do: local_call(account_id, msg, attempts - 1),
-              else: exit({reason, {GenServer, :call, [pid, msg, @call_timeout]}})
+              else: exit({reason, {GenServer, :call, [pid, msg, timeout]}})
         end
 
       {:error, _} = error ->
         error
     end
   end
+
+  defp call_timeout, do: Application.get_env(:mailstore, :actor_call_timeout, @call_timeout)
 
   defp stopping?(reason),
     do: reason in [:noproc, :normal, :shutdown] or match?({:shutdown, _}, reason)
@@ -484,7 +496,7 @@ defmodule Mailstore.Mailbox.AccountServer do
            tx(st, fn -> Commands.append(st.repo, f.id, st.tenant_id, msgs, opts) end) do
       unseen = for {m, uid} <- Enum.zip(msgs, uids), not Flags.seen?(m.flags_mask), do: uid
       keywords = Enum.flat_map(msgs, & &1.keywords)
-      st = FolderCache.advance(st, State.norm(name), uids, unseen, keywords, counters)
+      st = advance(st, State.norm(name), uids, unseen, keywords, counters)
       reply({:ok, uids}, st)
     else
       error -> reply(error, st)
@@ -535,7 +547,7 @@ defmodule Mailstore.Mailbox.AccountServer do
       st =
         st
         |> FolderCache.drop(dst.id)
-        |> FolderCache.advance(State.norm(to), Enum.map(mapping, &elem(&1, 1)), [], [], counters)
+        |> advance(State.norm(to), Enum.map(mapping, &elem(&1, 1)), [], [], counters)
 
       reply({:ok, %{uidvalidity: dst.uidvalidity, mapping: mapping}}, st)
     else
@@ -557,7 +569,7 @@ defmodule Mailstore.Mailbox.AccountServer do
 
       if mapping != [], do: State.notify(st, src.id, {:expunge, expunged, modseq})
       dst_uids = Enum.map(mapping, &elem(&1, 1))
-      st = FolderCache.advance(st, State.norm(to), dst_uids, [], [], dst_counters)
+      st = advance(st, State.norm(to), dst_uids, [], [], dst_counters)
 
       reply({:ok, %{uidvalidity: dst.uidvalidity, mapping: mapping}}, st)
     else
@@ -629,7 +641,7 @@ defmodule Mailstore.Mailbox.AccountServer do
 
       {name, _f} ->
         %{uids: uids, unseen: unseen, keywords: keywords, counters: counters} = update
-        noreply(FolderCache.advance(st, name, uids, unseen, keywords, counters))
+        noreply(advance(st, name, uids, unseen, keywords, counters))
     end
   end
 
@@ -649,6 +661,7 @@ defmodule Mailstore.Mailbox.AccountServer do
   end
 
   def handle_info({:EXIT, _pid, _reason}, st), do: noreply(st)
+  def handle_info(:unavailable, st), do: {:stop, {:shutdown, :unavailable}, st}
   def handle_info(:tenant_moved, st), do: {:stop, {:shutdown, :tenant_moved}, st}
 
   # Writes \Recent positions back: one UPDATE per actor lifetime.
@@ -749,8 +762,29 @@ defmodule Mailstore.Mailbox.AccountServer do
       send(self(), :tenant_moved)
       {:error, :tenant_moved}
 
+    # The cold tier failed (COPY and MOVE read bodies from it): nothing was written.
+    e in Unavailable ->
+      Logger.warning("account #{st.account_id}: #{Exception.message(e)}")
+      {:error, :unavailable}
+
     e in [Postgrex.Error, DBConnection.ConnectionError] ->
       db_error(st, e)
+  end
+
+  # FolderCache.advance/6 reads committed UIDs it has not heard about. If the shard
+  # fails there, the cache cannot be brought up to date: stop once the caller has its
+  # reply, and let the sessions resubscribe and resync from the database.
+  defp advance(st, name, uids, unseen, keywords, counters) do
+    FolderCache.advance(st, name, uids, unseen, keywords, counters)
+  rescue
+    e in [Postgrex.Error, DBConnection.ConnectionError] ->
+      Logger.warning(
+        "account #{st.account_id}: folder state not updated, stopping: " <>
+          Exception.message(e)
+      )
+
+      send(self(), :unavailable)
+      st
   end
 
   defp cached(st, f) do

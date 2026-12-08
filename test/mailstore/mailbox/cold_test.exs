@@ -156,6 +156,33 @@ defmodule Mailstore.Mailbox.ColdTest do
     assert Mailbox.fetch_raw(a.tenant_id, inbox.id, u4) == :error
   end
 
+  test "a failing cold store gives an error, and the actor that read from it lives on",
+       %{a: a} do
+    [u1, u2] = for n <- 1..2, do: append(a, raw(n, 10_000), :reply, 40)
+    {:ok, %{packs: packs}} = Cold.run()
+    assert packs > 0
+    File.rm_rf!(@root)
+    {:ok, actor} = Mailbox.AccountServer.ensure(a.id)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        # COPY reads the bodies inside the actor's transaction.
+        assert_raise Mailbox.Unavailable, fn -> Mailbox.copy(a.id, "INBOX", [u1, u2], "Junk") end
+
+        # FETCH reads them in the session.
+        {_, s} = Session.handle_command("l LOGIN bob@acme.test pw\r\n", Session.new())
+        {_, s} = Session.handle_command("s SELECT INBOX\r\n", s)
+        {out, s} = Session.handle_command("f UID FETCH #{u1} BODY.PEEK[]\r\n", s)
+        assert IO.iodata_to_binary(out) =~ "f NO [UNAVAILABLE]"
+        {out, _} = Session.handle_command("n NOOP\r\n", s)
+        assert IO.iodata_to_binary(out) =~ "n OK"
+      end)
+
+    assert log =~ "cold store"
+    assert Process.alive?(actor)
+    assert {:ok, %{messages_count: 0}} = Mailbox.status(a.id, "Junk")
+  end
+
   test "a run that died mid-upload is cleaned up by the next one", %{a: a, repo: repo} do
     raw = raw(1, 5_000)
     uid = append(a, raw, :reply, 40)

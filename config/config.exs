@@ -108,7 +108,9 @@ config :mailstore, :ingest,
 # Adapter Mailstore.Outbound.Kafka writes them to the relay sender's topic; the
 # MAILSTORE_OUTBOUND_KAFKA_* variables turn it on (config/runtime.exs). `relay` is the
 # relay sender's name for the SMTP relay to send through (its `server_name`); the
-# topic's max.message.bytes must allow `max_record_bytes`.
+# topic's max.message.bytes must allow `max_record_bytes`. `srs: [domain:, secret:]`
+# rewrites the envelope sender of forwards (Mailstore.Outbound.SRS; in prod
+# MAILSTORE_OUTBOUND_SRS_DOMAIN and MAILSTORE_OUTBOUND_SRS_SECRET).
 config :mailstore, :outbound,
   enabled: false,
   adapter: Mailstore.Outbound.Kafka,

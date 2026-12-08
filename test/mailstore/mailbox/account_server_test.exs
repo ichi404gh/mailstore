@@ -2,6 +2,7 @@ defmodule Mailstore.Mailbox.AccountServerTest do
   @moduledoc "Actor lifecycle (placement, idle shutdown, races) and its in-memory folder state."
   use Mailstore.DataCase, async: false
   alias Mailstore.Core.UidMap
+  alias Mailstore.Imap.Session
   alias Mailstore.Mailbox
   alias Mailstore.Mailbox.AccountServer
 
@@ -53,6 +54,65 @@ defmodule Mailstore.Mailbox.AccountServerTest do
     {:ok, pid} = AccountServer.ensure(a.id)
     :ok = DynamicSupervisor.terminate_child(Mailstore.Mailbox.AccountSupervisor, pid)
     assert {:ok, [1]} = Mailbox.append(a.id, "INBOX", [new_message()])
+  end
+
+  test "a crashed actor is not restarted, and crashes do not stop other actors", %{account: a} do
+    b = account_fixture("carol@acme.test")
+    {:ok, other} = AccountServer.ensure(b.id)
+
+    # More crashes in a row than a supervisor allows restarts (3 in 5 s by default).
+    for _ <- 1..5 do
+      {:ok, pid} = AccountServer.ensure(a.id)
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+      # Not restarted (the registry drops the name a moment after the exit).
+      assert eventually(fn -> AccountServer.whereis(a.id) == nil end)
+    end
+
+    assert Process.alive?(other)
+    # The next caller starts a new one.
+    assert {:ok, [1]} = Mailbox.append(a.id, "INBOX", [new_message()])
+  end
+
+  test "a call the actor does not answer in time is NO [UNAVAILABLE], the session lives on",
+       %{} do
+    Application.put_env(:mailstore, :actor_call_timeout, 200)
+    on_exit(fn -> Application.delete_env(:mailstore, :actor_call_timeout) end)
+    a = account_fixture("dave@acme.test", password: "pw")
+    {:ok, [uid]} = Mailbox.append(a.id, "INBOX", [new_message()])
+
+    s = Session.new()
+    {"l OK" <> _, s} = cmd(s, "l LOGIN dave@acme.test pw")
+    {_, s} = cmd(s, "s SELECT INBOX")
+    {:ok, actor} = AccountServer.ensure(a.id)
+
+    # Busy with something else, e.g. a long write of another session.
+    :sys.suspend(actor)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        {out, s} = cmd(s, "f UID STORE #{uid} +FLAGS (\\Seen)")
+        assert out =~ "f NO [UNAVAILABLE]"
+        :sys.resume(actor)
+        {out, _} = cmd(s, "g UID STORE #{uid} +FLAGS (\\Flagged)")
+        assert out =~ "g OK"
+      end)
+
+    assert log =~ "account actor unavailable: :timeout"
+  end
+
+  defp cmd(s, line) do
+    {out, s} = Session.handle_command(line <> "\r\n", s)
+    {IO.iodata_to_binary(out), s}
+  end
+
+  defp eventually(fun, tries \\ 50) do
+    cond do
+      fun.() -> true
+      tries == 0 -> false
+      true -> Process.sleep(10) && eventually(fun, tries - 1)
+    end
   end
 
   # The actor's memory against the database after a random mix of every write.

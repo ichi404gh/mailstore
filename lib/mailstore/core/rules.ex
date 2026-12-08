@@ -47,7 +47,11 @@ defmodule Mailstore.Core.Rules do
   `%{"redirect" => address}`, `%{"add_header" => [name, value]}` (on top, as Sieve
   `addheader`), `%{"set_header" => [name, value]}`, `%{"delete_header" => name}`,
   `%{"set_class" => class}`, `%{"notify" => name}` (reported to the caller, e.g. CRM
-  hooks). Values may use `${from_address}`, `${to_address}`, `${message_id}`.
+  hooks). Header values may use `${from_address}`, `${to_address}`, `${message_id}`;
+  the sender controls them, so CR, LF and NUL are dropped and they are cut at 512
+  bytes. A redirect address is a literal: a variable would let the message choose
+  where it goes. `Mailstore.Delivery` lets a redirect reach a mailbox of another
+  tenant only from a global rule.
   """
   alias Mailstore.Core.Rules.{Compiler, Engine}
 
@@ -104,6 +108,7 @@ defmodule Mailstore.Core.Rules do
   @typedoc "Result of `evaluate/3`."
   @type outcome :: %{
           keep: binary | nil,
+          message: binary,
           discarded: boolean,
           copies: [{target :: term, binary}],
           class: class,
@@ -122,9 +127,10 @@ defmodule Mailstore.Core.Rules do
   filtered by class), `:tree` (the message's `Mime.parse/1` result, if already known).
 
   Returns the outcome: `keep` (the bytes to store in the recipient's mailbox, or nil),
-  `discarded` (a `discard` action ran), `copies` (`{target, bytes}` for forwardings,
-  `{{:address, addr}, bytes}` for redirects), the final `class`, the names of the
-  rules that matched, notifications.
+  `message` (the message after every header edit, kept or not), `discarded` (a
+  `discard` action ran), `copies` (`{target, bytes}` for forwardings,
+  `{{:address, addr, scope}, bytes}` for redirects, `scope` that of the rule), the
+  final `class`, the names of the rules that matched, notifications.
   """
   @spec evaluate([t], binary, keyword) :: outcome
   defdelegate evaluate(rules, raw, opts \\ []), to: Engine

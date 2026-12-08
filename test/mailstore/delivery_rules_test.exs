@@ -77,6 +77,50 @@ defmodule Mailstore.DeliveryRulesTest do
     assert stored(bob) == []
   end
 
+  test "a tenant or account rule redirects within its tenant only; refused, the message stays",
+       %{tenant: tenant, bob: bob} do
+    carol = account_fixture("carol@acme.test", tenant: tenant)
+    eve = account_fixture("eve@other.test")
+    assert eve.tenant_id != tenant.id
+
+    redirect = fn scope, to ->
+      Directory.create_rule(%{
+        scope: scope,
+        tenant_id: if(scope == "tenant", do: tenant.id),
+        account_id: if(scope == "account", do: bob.id),
+        stage: "detect",
+        position: 1,
+        name: "to #{to}",
+        spec: %{
+          "test" => %{"header" => "Subject", "is" => to},
+          "actions" => [%{"redirect" => to}, "stop"]
+        }
+      })
+    end
+
+    {:ok, _} = redirect.("account", "carol@acme.test")
+    {:ok, _} = redirect.("tenant", "eve@other.test")
+
+    # Within the tenant: the copy goes to carol, bob keeps nothing.
+    raw = raw_message(subject: "carol@acme.test")
+    assert {:ok, [{:stored, id, "INBOX", 1}]} = Delivery.deliver(raw, "bob@acme.test")
+    assert id == carol.id
+    assert stored(bob) == []
+
+    # Into another tenant: refused, and bob keeps the message instead of losing it.
+    raw = raw_message(subject: "eve@other.test")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [{:stored, id, "INBOX", 1}]} = Delivery.deliver(raw, "bob@acme.test")
+        assert id == bob.id
+      end)
+
+    assert log =~ "redirect to eve@other.test, a mailbox of another tenant, refused"
+    assert stored(eve) == []
+    assert [^raw] = stored(bob)
+  end
+
   test "a mailbox filter (skip sequence) keeps matching mail out of forwarding",
        %{bob: bob, master: master} do
     {:ok, _} =

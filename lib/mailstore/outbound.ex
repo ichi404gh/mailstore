@@ -13,9 +13,15 @@ defmodule Mailstore.Outbound do
   * `Delivery.plan/1` turns every external target into a forward (`new/1`): the bytes
     to send (the copy the delivery rules made, with their forward headers), the
     envelope sender of the original, the target and a key.
-  * No SRS and no ARC: the copy goes out with the original envelope sender, as
-    forwarding through the relay works today (its DKIM signer signs for the `From`
-    domain).
+  * Envelope sender: the original one, or with `srs: [domain:, secret:]` configured,
+    an SRS address of that domain (`Outbound.SRS`), so that bounces come back to us
+    and not to whoever the original sender claimed to be. No ARC.
+  * Every copy carries `X-Mailstore-Loop` (`Mailstore.Delivery`); a message that comes
+    back with it is not forwarded again.
+  * The relay must not sign forwards (records with a `forward_key`) with the DKIM key
+    of the `From` domain: the sender of the original chose that domain, and anyone can
+    claim one of our tenants' domains. The original's own signature survives (only
+    header lines are added on top).
   * `deliver/1` returns only once the adapter has taken every forward for good (for
     Kafka: acknowledged by the broker). Ingest hands a batch's forwards over before it
     stores the batch and acks its offsets (`Delivery.forward/1`), so a forward is never
@@ -34,6 +40,8 @@ defmodule Mailstore.Outbound do
   `%{adapter}`) and `[:mailstore, :outbound, :dropped]` (`%{count}`).
   """
   use Supervisor
+
+  alias Mailstore.Outbound.SRS
 
   defmodule Error do
     @moduledoc """
@@ -89,13 +97,14 @@ defmodule Mailstore.Outbound do
   A forward of `raw` to `target`. Fields: `account_id`, `tenant_id` (the source
   account, where the key is recorded), `rcpt` (the original recipient), `target`,
   `raw`, `class`, and optional `delivery_key`, `sender` (envelope sender of the
-  original; nil or "" for a bounce), `received_at`.
+  original; nil or "" for a bounce; rewritten with SRS when configured), `received_at`.
   """
   @spec new(map) :: forward
   def new(fields) do
     fields
     |> Map.take([:account_id, :tenant_id, :rcpt, :target, :raw, :class, :sender, :received_at])
     |> Map.put(:key, key(fields[:delivery_key], fields.target))
+    |> Map.put(:sender, SRS.rewrite(fields[:sender], Keyword.get(config(), :srs)))
   end
 
   @doc """

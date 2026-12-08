@@ -11,14 +11,30 @@ defmodule Mailstore.Delivery do
   * Forwarding (`Directory.forwardings_for/2`): a copy for a master inbox (`copy`) or
     only the copy (`redirect`); warmup is filtered by `only_classes`. A copy is stored
     directly in the target mailbox and never routed again (one hop, no loops).
+  * A rule's `redirect` to one of our mailboxes stores the copy there, but into another
+    tenant's mailbox only from a global rule; a tenant or account rule that tries is
+    refused (`[:mailstore, :delivery, :redirect_refused]`).
   * External targets come back as `{:external, address}` and are sent out
-    (`forward/1`, `Mailstore.Outbound`) before anything is stored.
+    (`forward/1`, `Mailstore.Outbound`) before anything is stored. Each copy carries
+    `X-Mailstore-Loop: <recipient>`. A message that already has that header for its
+    recipient, or 30 `Received:` lines or more, came back through a forwarding
+    loop: it is not sent out again (`[:mailstore, :delivery, :loop]`).
+  * A refused redirect or a forward not sent never loses the message: unless a rule
+    discarded it, it stays in the recipient's mailbox, as Sieve keeps it when a
+    redirect fails.
 
   The original and its copies are stored in one transaction, together with everything
   else in the batch and the keys of its sent forwards (`Mailstore.Mailbox.deliver/1`).
   """
-  alias Mailstore.Core.{MessageClass, NewMessage, Rules}
+  require Logger
+
+  alias Mailstore.Core.{Headers, MessageClass, NewMessage, Rules}
   alias Mailstore.{Directory, Mailbox, Outbound}
+
+  # On every external copy, with the recipient it was forwarded for.
+  @loop_header "X-Mailstore-Loop"
+  # A message with this many Received: lines is looping somewhere (Postfix: 50).
+  @max_hops 30
 
   @typedoc """
   One message for one recipient: `rcpt` (envelope recipient) and `raw`, plus optional
@@ -106,12 +122,9 @@ defmodule Mailstore.Delivery do
         )
 
       emit_matched(outcome.matched)
+      {kept, copies, external} = route(outcome, account, entry)
 
-      kept = if outcome.keep, do: [{account.id, account.tenant_id, outcome.keep}], else: []
-
-      {copies, external} = Enum.reduce(outcome.copies, {[], []}, &route_copy/2)
-
-      targets = kept ++ Enum.reverse(copies)
+      targets = kept ++ copies
       msgs = messages(targets, base, entry, outcome.class)
 
       {:ok,
@@ -121,7 +134,7 @@ defmodule Mailstore.Delivery do
            for({id, tenant_id, bytes} <- targets, do: item(id, tenant_id, msgs[bytes], entry)),
          external:
            for(
-             {address, bytes} <- Enum.reverse(external),
+             {address, bytes} <- external,
              do: forward(account, address, bytes, entry, outcome.class)
            ),
          discarded: outcome.discarded,
@@ -202,16 +215,98 @@ defmodule Mailstore.Delivery do
     outcomes
   end
 
-  # Copies from the rules: accounts are stored, addresses forwarded, except that a
-  # redirect to one of our own mailboxes (e.g. the bounce mailbox) is stored.
-  defp route_copy({{:account, id, tenant_id}, bytes}, {copies, ext}),
-    do: {[{id, tenant_id, bytes} | copies], ext}
+  # Where the message and its copies go: `{kept, copies, external}`, the first two as
+  # `{account_id, tenant_id, bytes}`, the last as `{address, bytes}`.
+  defp route(outcome, account, entry) do
+    {copies, external, refused} =
+      Enum.reduce(outcome.copies, {[], [], []}, &route_copy(&1, &2, account))
 
-  defp route_copy({{:address, address}, bytes}, {copies, ext}) do
+    external = Enum.reverse(external)
+    looped = external != [] and loop?(entry.raw, account)
+    if refused != [], do: report_refused(account, refused)
+    if looped, do: report_loop(account, external)
+
+    kept =
+      case keep(outcome, refused != [] or looped) do
+        nil -> []
+        bytes -> [{account.id, account.tenant_id, bytes}]
+      end
+
+    {kept, Enum.reverse(copies), if(looped, do: [], else: external)}
+  end
+
+  # What the recipient keeps. A redirect refused or a forward not sent must not lose
+  # the message: unless a rule discarded it, it stays, as Sieve keeps it when a
+  # redirect fails.
+  defp keep(%{keep: bytes}, _undelivered) when bytes != nil, do: bytes
+  defp keep(%{discarded: true}, _undelivered), do: nil
+  defp keep(outcome, true), do: outcome.message
+  defp keep(_outcome, false), do: nil
+
+  # Copies from the rules: accounts are stored, addresses forwarded, except that an
+  # address of one of our own mailboxes is stored there. A rule's redirect (it carries
+  # the rule's scope) reaches another tenant's mailbox only from a global rule, e.g.
+  # the bounce mailbox; forwardings are configured per account and stay as they are.
+  defp route_copy({{:account, id, tenant_id}, bytes}, {copies, ext, refused}, _account),
+    do: {[{id, tenant_id, bytes} | copies], ext, refused}
+
+  defp route_copy({{:address, address, scope}, bytes}, {copies, ext, refused}, account) do
     case Directory.lookup_account(address) do
-      {:ok, target} -> {[{target.id, target.tenant_id, bytes} | copies], ext}
-      _ -> {copies, [{address, bytes} | ext]}
+      {:ok, target} when target.tenant_id != account.tenant_id and scope != :global ->
+        {copies, ext, [{address, scope} | refused]}
+
+      {:ok, target} ->
+        {[{target.id, target.tenant_id, bytes} | copies], ext, refused}
+
+      _ ->
+        {copies, [{address, bytes} | ext], refused}
     end
+  end
+
+  defp route_copy({{:address, address}, bytes}, {copies, ext, refused}, _account) do
+    case Directory.lookup_account(address) do
+      {:ok, target} -> {[{target.id, target.tenant_id, bytes} | copies], ext, refused}
+      _ -> {copies, [{address, bytes} | ext], refused}
+    end
+  end
+
+  # The message went out from this mailbox before and came back, or has passed through
+  # too many hops to be anything but a loop.
+  defp loop?(raw, account) do
+    headers = Headers.parse(raw)
+    me = String.downcase(account.address)
+    loop_header = String.downcase(@loop_header)
+
+    Enum.count(headers, &(elem(&1, 0) == "received")) >= @max_hops or
+      Enum.any?(headers, fn {name, value} ->
+        name == loop_header and String.downcase(value) == me
+      end)
+  end
+
+  defp report_loop(account, external) do
+    Logger.warning(
+      "delivery to #{account.address}: forwarding loop, #{length(external)} " <>
+        "forward(s) not sent, the message is kept"
+    )
+
+    :telemetry.execute([:mailstore, :delivery, :loop], %{count: length(external)}, %{
+      account_id: account.id
+    })
+  end
+
+  defp report_refused(account, refused) do
+    for {address, scope} <- refused do
+      Logger.warning(
+        "delivery to #{account.address}: redirect to #{address}, a mailbox of another " <>
+          "tenant, refused (rule scope #{inspect(scope)})"
+      )
+    end
+
+    :telemetry.execute(
+      [:mailstore, :delivery, :redirect_refused],
+      %{count: length(refused)},
+      %{account_id: account.id}
+    )
   end
 
   # Forwarding targets that fire for this class, as Rules expects them.
@@ -264,7 +359,7 @@ defmodule Mailstore.Delivery do
       rcpt: entry.rcpt,
       target: address,
       sender: entry[:sender],
-      raw: bytes,
+      raw: Headers.prepend(bytes, @loop_header, account.address),
       class: class,
       received_at: entry[:internal_date]
     })

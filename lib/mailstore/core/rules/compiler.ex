@@ -168,8 +168,12 @@ defmodule Mailstore.Core.Rules.Compiler do
       else: {:error, "forward headers: expected [[name, value], ...]"}
   end
 
-  defp compile_action(%{"redirect" => address}) when is_binary(address),
-    do: {:ok, {:redirect, address}}
+  # A literal address only: a variable would let the message pick where it goes.
+  defp compile_action(%{"redirect" => address}) when is_binary(address) do
+    if Regex.match?(~r/\A[^\s@<>()\[\]\\,;:"$]{1,64}@[a-zA-Z0-9.-]{1,253}\z/, address),
+      do: {:ok, {:redirect, address}},
+      else: {:error, "redirect: expected a literal address, got #{inspect(address)}"}
+  end
 
   defp compile_action(%{"delete_header" => name}) when is_binary(name),
     do: {:ok, {:delete_header, name}}
